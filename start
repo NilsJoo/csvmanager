@@ -1,0 +1,4114 @@
+<?php
+session_start();
+ob_start();
+header('Content-Type: text/html; charset=UTF-8');
+mb_internal_encoding('UTF-8');
+
+// Leistungskonfiguration - dynamisch angepasst
+ini_set('max_execution_time', 600);      // 10 Minuten max. Ausführungszeit
+set_time_limit(600);                      
+ini_set('memory_limit', '4096M');        // 4GB RAM-Zuweisung
+ini_set('zlib.output_compression', 'On'); // Komprimierte Ausgabe
+ini_set('output_buffering', '4096');     // Optimierte Puffergröße
+
+// Fehlerbehandlung - für die Entwicklung eingeschaltet
+$debug_mode = true; // Debug-Informationen anzeigen
+if ($debug_mode) {
+    error_reporting(E_ALL);
+    ini_set('display_errors', 1);
+} else {
+    error_reporting(0);
+    ini_set('display_errors', 0);
+}
+
+// Pfadkonstanten
+define('UPLOAD_DIR', 'uploads/');
+define('CACHE_DIR', 'cache/');
+define('INDEX_DIR', 'indexes/');
+
+// Erforderliche Verzeichnisse erstellen
+foreach ([UPLOAD_DIR, CACHE_DIR, INDEX_DIR] as $dir) {
+    if (!file_exists($dir)) {
+        mkdir($dir, 0777, true);
+    }
+}
+
+// -------------------- HILFSFUNKTIONEN ---------------------
+
+/**
+ * Erweitertes Logging-System für bessere Nachverfolgung
+ */
+function logSystem($message, $category = 'info', $context = []) {
+    $timestamp = microtime(true);
+    $formatted_time = date('H:i:s') . '.' . sprintf('%03d', ($timestamp - floor($timestamp)) * 1000);
+    
+    // Kontextdaten formatieren, falls vorhanden
+    $contextStr = '';
+    if (!empty($context)) {
+        $contextData = [];
+        foreach ($context as $key => $value) {
+            if (is_array($value)) {
+                $contextData[] = "$key: " . json_encode($value, JSON_UNESCAPED_UNICODE);
+            } else {
+                $contextData[] = "$key: $value";
+            }
+        }
+        $contextStr = ' [' . implode(', ', $contextData) . ']';
+    }
+    
+    // Kategorie-Icon für bessere Unterscheidung
+    $icon = '✅';
+    switch ($category) {
+        case 'error': $icon = '❌'; break;
+        case 'warning': $icon = '⚠️'; break;
+        case 'info': $icon = 'ℹ️'; break;
+        case 'success': $icon = '✅'; break;
+        case 'performance': $icon = '⚡'; break;
+        case 'data': $icon = '📊'; break;
+        case 'system': $icon = '🔧'; break;
+    }
+    
+    $log_entry = "$formatted_time - $icon $message$contextStr";
+    
+    if (!isset($_SESSION['debug_log'])) {
+        $_SESSION['debug_log'] = [];
+    }
+    
+    $_SESSION['debug_log'][] = $log_entry;
+    
+    // Log-Größe angemessen halten
+    if (count($_SESSION['debug_log']) > 2000) {
+        array_shift($_SESSION['debug_log']);
+    }
+    
+    return true;
+}
+
+/**
+ * Bytes in menschenlesbares Format formatieren
+ */
+function formatBytes($bytes, $precision = 2) {
+    $units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    
+    $bytes = max($bytes, 0);
+    $pow = floor(($bytes ? log($bytes) : 0) / log(1024));
+    $pow = min($pow, count($units) - 1);
+    
+    $bytes /= pow(1024, $pow);
+    
+    return round($bytes, $precision) . ' ' . $units[$pow];
+}
+
+/**
+ * Dateinamen für sichere Speicherung bereinigen
+ */
+function sanitizeFilename($filename) {
+    // Nicht-alphanumerische Zeichen entfernen
+    $filename = preg_replace('/[^a-zA-Z0-9_\-.]/', '_', $filename);
+    
+    // Länge begrenzen
+    $filename = substr($filename, 0, 80);
+    
+    return $filename;
+}
+
+// -------------------- SESSION-INITIALISIERUNG ---------------------
+
+/**
+ * Session mit erforderlichen Datenstrukturen initialisieren
+ */
+function initializeSession() {
+    // Grundlegende Datenstrukturen initialisieren
+    $sessionKeys = [
+        'uploaded_files',     // Liste hochgeladener Dateien
+        'schema_registry',    // Schema-Registry für Dateistrukturen
+        'custom_lists',       // Benutzerdefinierte Listen
+        'debug_log',          // Debug-Protokolle
+        'value_index',        // Wert -> [Orte] Index
+        'file_index',         // Datei -> [Zeilenindex -> Daten]
+        'entity_graph',       // Entitätsbeziehungsgraph
+        'field_semantics',    // Semantisches Feldmapping
+        'id_registry',        // ID-Register für Zusammenführung
+        'field_statistics',   // Feldstatistiken für Datenqualität
+        'stats'               // Allgemeine Statistiken
+    ];
+    
+    foreach ($sessionKeys as $key) {
+        if (!isset($_SESSION[$key])) {
+            $_SESSION[$key] = [];
+        }
+    }
+    
+    // Letzte Operation verfolgen
+    if (!isset($_SESSION['last_operation'])) {
+        $_SESSION['last_operation'] = null;
+    }
+}
+
+// Session initialisieren
+initializeSession();
+
+// -------------------- CSV-DATEI-HANDLING ---------------------
+
+/**
+ * Verbesserte CSV-Upload-Funktion mit robusterem Fehlerhandling
+ */
+function uploadCSV() {
+    $result = ['success' => false, 'message' => '', 'stats' => []];
+    $start_time = microtime(true);
+    
+    if (!isset($_FILES['csv_files']) || empty($_FILES['csv_files']['name'][0])) {
+        $result['message'] = 'Keine Dateien ausgewählt.';
+        return $result;
+    }
+    
+    $files = $_FILES['csv_files'];
+    $file_count = count($files['name']);
+    $success_count = 0;
+    $error_count = 0;
+    $total_rows = 0;
+    $total_values = 0;
+    $potential_relationships = [];
+    
+    // Umfassende Statistiken initialisieren
+    $stats = [
+        'start_time' => $start_time,
+        'files' => $file_count,
+        'rows_processed' => 0,
+        'values_indexed' => 0,
+        'memory_before' => memory_get_usage(true),
+        'file_stats' => [],
+        'potential_relationships' => [],
+        'schema_insights' => [],
+        'quality_metrics' => [],
+        'errors' => []
+    ];
+    
+    logSystem("Upload von $file_count Dateien gestartet", 'system');
+    
+    // Jede Datei verarbeiten
+    for ($i = 0; $i < $file_count; $i++) {
+        if (empty($files['name'][$i])) continue;
+        
+        $file_name = basename($files['name'][$i]);
+        $file_tmp = $files['tmp_name'][$i];
+        $file_path = UPLOAD_DIR . $file_name;
+        $file_start_time = microtime(true);
+        
+        // Dateistatistiken initialisieren
+        $file_stats = [
+            'name' => $file_name,
+            'start_time' => $file_start_time,
+            'rows_processed' => 0,
+            'values_indexed' => 0,
+            'columns' => 0,
+            'data_types' => [],
+            'quality_score' => 0
+        ];
+        
+        // Dateityp-Validierung mit erhöhter Flexibilität
+        $file_extension = strtolower(pathinfo($file_name, PATHINFO_EXTENSION));
+        
+        // Mehr Flexibilität bei der Dateierweiterung (CSV, TXT, DAT)
+        if (!in_array($file_extension, ['csv', 'txt', 'dat'])) {
+            logSystem("Datei übersprungen - kein CSV-kompatibler Typ: $file_name", 'warning');
+            $stats['errors'][] = "Datei $file_name: Unzulässiger Dateityp ($file_extension). Erlaubte Typen: CSV, TXT, DAT";
+            $error_count++;
+            continue;
+        }
+        
+        // Datei hochladen und verarbeiten
+        try {
+            if (move_uploaded_file($file_tmp, $file_path)) {
+                logSystem("Datei hochgeladen: $file_name", 'success');
+                
+                // Zur Liste hinzufügen, falls noch nicht vorhanden
+                if (!in_array($file_name, $_SESSION['uploaded_files'])) {
+                    $_SESSION['uploaded_files'][] = $file_name;
+                }
+                
+                // Verbesserte CSV-Validierung - prüfen ob die Datei tatsächlich Daten enthält
+                if (filesize($file_path) == 0) {
+                    logSystem("Leere Datei übersprungen: $file_name", 'warning');
+                    $stats['errors'][] = "Datei $file_name ist leer";
+                    $error_count++;
+                    continue;
+                }
+                
+                // Verbesserte Schemaanalyse mit Fehlerbehandlung
+                try {
+                    $schema_info = analyzeCSVSchema($file_path, $file_name);
+                    
+                    if (empty($schema_info['columns'])) {
+                        logSystem("Keine gültigen Spalten in: $file_name", 'error');
+                        $stats['errors'][] = "Datei $file_name: Konnte keine Spalten identifizieren";
+                        $error_count++;
+                        continue;
+                    }
+                    
+                    $file_stats['columns'] = count($schema_info['columns']);
+                    $file_stats['data_types'] = $schema_info['data_types'];
+                    $file_stats['quality_score'] = $schema_info['quality_score'];
+                    
+                    // Schema registrieren
+                    $_SESSION['schema_registry'][$file_name] = $schema_info;
+                    
+                    // Optimierte Indexierung mit Fehlerbehandlung
+                    try {
+                        $indexing_stats = indexCSVData($file_path, $file_name, $schema_info);
+                        $file_stats['rows_processed'] = $indexing_stats['rows'];
+                        $file_stats['values_indexed'] = $indexing_stats['values'];
+                        $total_rows += $indexing_stats['rows'];
+                        $total_values += $indexing_stats['values'];
+                        
+                        // Potenzielle Beziehungen entdecken
+                        $relationships = discoverRelationships($file_name, $schema_info);
+                        $file_stats['relationship_hints'] = $relationships;
+                        $potential_relationships = array_merge($potential_relationships, $relationships);
+                        
+                        $success_count++;
+                        
+                        // Dateistatistiken vervollständigen
+                        $file_stats['end_time'] = microtime(true);
+                        $file_stats['duration'] = $file_stats['end_time'] - $file_stats['start_time'];
+                        $stats['file_stats'][$file_name] = $file_stats;
+                        
+                        logSystem("Datei indexiert: $file_name - {$indexing_stats['rows']} Zeilen in " . 
+                                round($file_stats['duration']*1000) . " ms", 'performance', 
+                                ['values' => $indexing_stats['values']]);
+                    } catch (Exception $e) {
+                        logSystem("Fehler beim Indexieren: $file_name - " . $e->getMessage(), 'error');
+                        $stats['errors'][] = "Datei $file_name: Indexierungsfehler - " . $e->getMessage();
+                        $error_count++;
+                    }
+                } catch (Exception $e) {
+                    logSystem("Fehler bei der Schemaanalyse: $file_name - " . $e->getMessage(), 'error');
+                    $stats['errors'][] = "Datei $file_name: Schemaanalysefehler - " . $e->getMessage();
+                    $error_count++;
+                }
+            } else {
+                logSystem("Fehler beim Hochladen der Datei: $file_name", 'error');
+                $stats['errors'][] = "Datei $file_name: Upload fehlgeschlagen";
+                $error_count++;
+            }
+        } catch (Exception $e) {
+            logSystem("Unerwarteter Fehler bei Datei: $file_name - " . $e->getMessage(), 'error');
+            $stats['errors'][] = "Datei $file_name: " . $e->getMessage();
+            $error_count++;
+        }
+    }
+    
+    // Nach der Verarbeitung den Entitätsbeziehungsgraphen erstellen
+    if ($success_count > 0) {
+        try {
+            buildEntityGraph($potential_relationships);
+        } catch (Exception $e) {
+            logSystem("Fehler beim Erstellen des Entitätsgraphen: " . $e->getMessage(), 'error');
+            $stats['errors'][] = "Entitätsgraph-Fehler: " . $e->getMessage();
+        }
+    }
+    
+    // Gesamtstatistiken abschließen
+    $stats['end_time'] = microtime(true);
+    $stats['duration'] = $stats['end_time'] - $stats['start_time'];
+    $stats['success_count'] = $success_count;
+    $stats['error_count'] = $error_count;
+    $stats['rows_processed'] = $total_rows;
+    $stats['values_indexed'] = $total_values;
+    $stats['memory_after'] = memory_get_usage(true);
+    $stats['memory_used'] = $stats['memory_after'] - $stats['memory_before'];
+    $stats['potential_relationships'] = $potential_relationships;
+    
+    $_SESSION['stats'] = $stats;
+    
+    if ($success_count > 0) {
+        $result['success'] = true;
+        
+        // Fehlermeldungen in die Erfolgsmeldung einbauen, wenn es welche gibt
+        if ($error_count > 0) {
+            $result['message'] = "$success_count von $file_count Datei(en) erfolgreich verarbeitet. 
+                           $error_count Datei(en) konnten nicht verarbeitet werden.
+                           $total_rows Zeilen verarbeitet, $total_values Werte indexiert in ".
+                           round($stats['duration']*1000)." Millisekunden.";
+        } else {
+            $result['message'] = "$success_count Datei(en) erfolgreich hochgeladen und indexiert. 
+                           $total_rows Zeilen verarbeitet, $total_values Werte indexiert in ".
+                           round($stats['duration']*1000)." Millisekunden.";
+        }
+        
+        $result['stats'] = $stats;
+    } else {
+        $errors = implode("\n", $stats['errors']);
+        $result['message'] = "Keine Dateien konnten verarbeitet werden. Fehler:\n$errors";
+    }
+    
+    return $result;
+}
+
+/**
+ * Verbesserte Schemaanalyse mit robusterem CSV-Parsing
+ */
+function analyzeCSVSchema($file_path, $file_name) {
+    $start_time = microtime(true);
+    logSystem("Starte Schemaanalyse für $file_name", 'system');
+    
+    $schema = [
+        'columns' => [],
+        'data_types' => [],
+        'id_columns' => [],
+        'nullable_columns' => [],
+        'unique_columns' => [],
+        'column_statistics' => [],
+        'quality_score' => 0,
+        'sample_data' => [],
+        'delimiter' => ',', // Standardtrennzeichen
+        'encoding' => 'UTF-8' // Standardkodierung
+    ];
+    
+    // Datei öffnen mit besserer Fehlerbehandlung
+    $handle = @fopen($file_path, 'r');
+    if (!$handle) {
+        throw new Exception("Konnte Datei nicht öffnen: $file_path");
+    }
+    
+    // Erste Zeile lesen für die Erkennung des Trennzeichens
+    $first_line = fgets($handle);
+    if ($first_line === false) {
+        fclose($handle);
+        throw new Exception("Leere oder ungültige CSV-Datei: $file_path");
+    }
+    
+    // Zurück zum Dateianfang
+    rewind($handle);
+    
+    // Trennzeichen automatisch erkennen
+    $possible_delimiters = [',', ';', "\t", '|'];
+    $delimiter = detectDelimiter($first_line, $possible_delimiters);
+    $schema['delimiter'] = $delimiter;
+    
+    // Header mit erkanntem Trennzeichen lesen
+    $header = fgetcsv($handle, 0, $delimiter);
+    if ($header === false) {
+        fclose($handle);
+        throw new Exception("Konnte CSV-Header nicht lesen: $file_path");
+    }
+    
+    // Prüfen ob Header gültig ist (keine leeren Spalten, eindeutige Namen)
+    $valid_header = validateHeader($header);
+    
+    if (!$valid_header['valid']) {
+        fclose($handle);
+        throw new Exception("Ungültiger CSV-Header: " . $valid_header['message']);
+    }
+    
+    $header = $valid_header['header']; // Bereinigter Header
+    
+    // Spaltendaten initialisieren
+    foreach ($header as $index => $column_name) {
+        // Spaltenname bereinigen
+        $clean_column = trim($column_name);
+        
+        // Sicherstellen, dass der Name nicht leer ist
+        if (empty($clean_column)) {
+            $clean_column = "Column_" . ($index + 1);
+        }
+        
+        $schema['columns'][] = [
+            'index' => $index,
+            'name' => $clean_column,
+            'file' => $file_name
+        ];
+        
+        // Statistiken für diese Spalte initialisieren
+        $schema['column_statistics'][$clean_column] = [
+            'null_count' => 0,
+            'unique_values' => [],
+            'min_value' => null,
+            'max_value' => null,
+            'avg_length' => 0,
+            'total_length' => 0,
+            'sample_values' => []
+        ];
+        
+        // Intelligente ID-Spaltenerkennung mit verbesserter Regex
+        if (preg_match('/(^|_)([Ii][Dd]|[Ii][Dd][Ee][Nn][Tt]|[Kk][Ee][Yy])($|_)/', $clean_column) || 
+            strcasecmp($clean_column, 'ID') === 0) {
+            $schema['id_columns'][] = $clean_column;
+        }
+    }
+    
+    // Stichprobe von Datenzeilen für Typ- und Einschränkungserkennung mit besserer Fehlerbehandlung
+    $row_index = 0;
+    $sample_size = min(1000, filesize($file_path) / 100); // Intelligente Stichprobennahme
+    $total_rows_analyzed = 0;
+    $data_types = array_fill_keys($header, []);
+    
+    try {
+        while (($row = fgetcsv($handle, 0, $delimiter)) !== false && $total_rows_analyzed < $sample_size) {
+            $total_rows_analyzed++;
+            
+            // Stichprobendaten für spätere Analyse sammeln
+            if ($total_rows_analyzed <= 5) {
+                // Kombiniere nur, wenn die Anzahl der Spalten übereinstimmt
+                if (count($row) == count($header)) {
+                    $schema['sample_data'][] = array_combine($header, $row);
+                } else {
+                    $schema['sample_data'][] = array_combine(
+                        $header, 
+                        array_pad(array_slice($row, 0, count($header)), count($header), '')
+                    );
+                }
+            }
+            
+            foreach ($header as $col_index => $column_name) {
+                $clean_column = trim($column_name);
+                
+                // Überspringen, wenn die Spalte in dieser Zeile nicht existiert
+                if (!isset($row[$col_index])) {
+                    $schema['column_statistics'][$clean_column]['null_count']++;
+                    continue;
+                }
+                
+                $value = $row[$col_index];
+                
+                // Bis zu 10 Beispielwerte sammeln
+                if (count($schema['column_statistics'][$clean_column]['sample_values']) < 10 && !empty($value)) {
+                    $schema['column_statistics'][$clean_column]['sample_values'][] = $value;
+                }
+                
+                // Eindeutigkeit verfolgen
+                if (!empty($value)) {
+                    $schema['column_statistics'][$clean_column]['unique_values'][$value] = true;
+                    
+                    // Zeichenfolgenstatistiken berechnen
+                    $value_length = mb_strlen($value);
+                    $schema['column_statistics'][$clean_column]['total_length'] += $value_length;
+                    
+                    // Min/Max für numerische Werte verfolgen
+                    if (is_numeric($value)) {
+                        if ($schema['column_statistics'][$clean_column]['min_value'] === null || 
+                            $value < $schema['column_statistics'][$clean_column]['min_value']) {
+                            $schema['column_statistics'][$clean_column]['min_value'] = $value;
+                        }
+                        if ($schema['column_statistics'][$clean_column]['max_value'] === null || 
+                            $value > $schema['column_statistics'][$clean_column]['max_value']) {
+                            $schema['column_statistics'][$clean_column]['max_value'] = $value;
+                        }
+                    }
+                } else {
+                    $schema['column_statistics'][$clean_column]['null_count']++;
+                }
+                
+                // Datentyp erkennen
+                $detected_type = detectDataType($value);
+                if (!isset($data_types[$column_name][$detected_type])) {
+                    $data_types[$column_name][$detected_type] = 0;
+                }
+                $data_types[$column_name][$detected_type]++;
+            }
+            
+            $row_index++;
+        }
+    } catch (Exception $e) {
+        // Fehler beim CSV-Parsing protokollieren, aber fortfahren
+        logSystem("Warnung beim CSV-Parsing: " . $e->getMessage(), 'warning');
+    }
+    
+    fclose($handle);
+    
+    // Schemaanalyse abschließen
+    foreach ($header as $column_name) {
+        $clean_column = trim($column_name);
+        
+        // Dominanten Datentyp bestimmen
+        $dominant_type = 'string'; // Standard
+        $max_count = 0;
+        
+        if (isset($data_types[$column_name])) {
+            foreach ($data_types[$column_name] as $type => $count) {
+                if ($count > $max_count) {
+                    $max_count = $count;
+                    $dominant_type = $type;
+                }
+            }
+        }
+        
+        $schema['data_types'][$clean_column] = $dominant_type;
+        
+        // Durchschnittliche Länge berechnen
+        if ($total_rows_analyzed > 0) {
+            $null_count = $schema['column_statistics'][$clean_column]['null_count'];
+            $non_null_count = $total_rows_analyzed - $null_count;
+            if ($non_null_count > 0) {
+                $schema['column_statistics'][$clean_column]['avg_length'] = 
+                    $schema['column_statistics'][$clean_column]['total_length'] / $non_null_count;
+            }
+        }
+        
+        // Bestimmen, ob Spalte nullable ist
+        if ($total_rows_analyzed > 0) {
+            $null_ratio = $schema['column_statistics'][$clean_column]['null_count'] / $total_rows_analyzed;
+            if ($null_ratio > 0) {
+                $schema['nullable_columns'][] = $clean_column;
+            }
+        }
+        
+        // Bestimmen, ob Spalte eindeutige Werte hat
+        $unique_count = count($schema['column_statistics'][$clean_column]['unique_values']);
+        $non_null_count = $total_rows_analyzed - $schema['column_statistics'][$clean_column]['null_count'];
+        
+        if ($non_null_count > 0) {
+            $uniqueness_ratio = $unique_count / $non_null_count;
+            if ($uniqueness_ratio > 0.9) { // >90% eindeutige Werte deuten auf Schlüssel hin
+                $schema['unique_columns'][] = $clean_column;
+            }
+        }
+    }
+    
+    // Gesamtqualitätswert berechnen (0-100)
+    $has_id_columns = !empty($schema['id_columns']) ? 30 : 0;
+    $unique_columns_score = min(30, count($schema['unique_columns']) * 10);
+    $column_count_score = min(20, count($schema['columns']));
+    $data_completeness = 0;
+    
+    if ($total_rows_analyzed > 0 && count($schema['columns']) > 0) {
+        foreach ($schema['column_statistics'] as $col => $stats) {
+            $null_ratio = $stats['null_count'] / $total_rows_analyzed;
+            $data_completeness += (1 - $null_ratio) * (1 / count($schema['columns']));
+        }
+    }
+    
+    $data_completeness_score = round($data_completeness * 20);
+    $schema['quality_score'] = $has_id_columns + $unique_columns_score + $column_count_score + $data_completeness_score;
+    
+    $end_time = microtime(true);
+    logSystem("Schemaanalyse abgeschlossen für $file_name in " . round(($end_time - $start_time) * 1000) . " ms", 
+             'performance', ['columns' => count($schema['columns']), 'quality' => $schema['quality_score']]);
+    
+    return $schema;
+}
+
+/**
+ * CSV-Trennzeichen automatisch erkennen
+ */
+function detectDelimiter($line, $possible_delimiters) {
+    $highest_count = 0;
+    $delimiter = ','; // Standard
+    
+    foreach ($possible_delimiters as $del) {
+        $count = substr_count($line, $del);
+        if ($count > $highest_count) {
+            $highest_count = $count;
+            $delimiter = $del;
+        }
+    }
+    
+    return $delimiter;
+}
+
+/**
+ * CSV-Header validieren und bereinigen
+ */
+function validateHeader($header) {
+    // Leere Header entfernen
+    $header = array_map('trim', $header);
+    
+    // Leere Spaltennamen zählen
+    $empty_columns = 0;
+    foreach ($header as $column) {
+        if (empty($column)) {
+            $empty_columns++;
+        }
+    }
+    
+    // Wenn zu viele leere Spalten, ist der Header wahrscheinlich ungültig
+    if ($empty_columns > count($header) / 2) {
+        return [
+            'valid' => false,
+            'message' => "Zu viele leere Spaltennamen ($empty_columns von " . count($header) . ")"
+        ];
+    }
+    
+    // Duplikate finden und umbenennen
+    $seen = [];
+    $duplicates = 0;
+    
+    foreach ($header as $key => $column) {
+        if (empty($column)) {
+            $header[$key] = "Column_" . ($key + 1);
+        } elseif (isset($seen[$column])) {
+            $duplicates++;
+            $header[$key] = $column . "_" . $duplicates;
+        }
+        
+        $seen[$header[$key]] = true;
+    }
+    
+    return [
+        'valid' => true,
+        'header' => $header,
+        'duplicates' => $duplicates,
+        'empty_renamed' => $empty_columns
+    ];
+}
+
+/**
+ * Verbesserte Datentyperkennung
+ */
+function detectDataType($value) {
+    if ($value === null || $value === '') {
+        return 'null';
+    }
+    
+    // Auf Boolean prüfen
+    $lower_value = strtolower(trim($value));
+    if (in_array($lower_value, ['true', 'false', 'yes', 'no', '1', '0', 'y', 'n', 'wahr', 'falsch', 'ja', 'nein'])) {
+        return 'boolean';
+    }
+    
+    // Auf Datum/Datetime prüfen mit erweiterter Erkennung
+    $date_patterns = [
+        '/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?/',  // ISO-Format (2023-04-15)
+        '/^\d{1,2}\/\d{1,2}\/\d{4}/',                 // US-Format (4/15/2023)
+        '/^\d{1,2}\.\d{1,2}\.\d{4}/',                 // DE-Format (15.04.2023)
+        '/^\d{1,2}-\d{1,2}-\d{4}/',                   // UK-Format (15-04-2023)
+        '/^\d{4}\.\d{2}\.\d{2}/'                      // Asia-Format (2023.04.15)
+    ];
+    
+    foreach ($date_patterns as $pattern) {
+        if (preg_match($pattern, $value)) {
+            return 'datetime';
+        }
+    }
+    
+    // Auf Integer prüfen mit verbesserter Erkennung für diverse Formate
+    $int_pattern = '/^[-+]?\d+$/';  // Positive und negative ganze Zahlen
+    if (preg_match($int_pattern, trim($value))) {
+        return 'integer';
+    }
+    
+    // Auf Float prüfen mit besserer Erkennung internationaler Zahlenformate
+    $float_pattern1 = '/^[-+]?\d+\.\d+$/';  // Punkt als Dezimaltrenner
+    $float_pattern2 = '/^[-+]?\d+,\d+$/';   // Komma als Dezimaltrenner
+    
+    if (preg_match($float_pattern1, trim($value)) || preg_match($float_pattern2, trim($value))) {
+        return 'float';
+    }
+    
+    // Auf Währung prüfen
+    $currency_pattern = '/^[-+]?[$€£¥]?\s?\d+([.,]\d+)?([kmbt])?$/i';
+    if (preg_match($currency_pattern, trim($value))) {
+        return 'currency';
+    }
+    
+    // Auf Prozentsatz prüfen
+    $percentage_pattern = '/^[-+]?\d+([.,]\d+)?%$/';
+    if (preg_match($percentage_pattern, trim($value))) {
+        return 'percentage';
+    }
+    
+    // Auf E-Mail prüfen mit zuverlässigerer Validierung
+    if (filter_var($value, FILTER_VALIDATE_EMAIL)) {
+        return 'email';
+    }
+    
+    // Auf URL prüfen
+    if (filter_var($value, FILTER_VALIDATE_URL)) {
+        return 'url';
+    }
+    
+    // Auf Telefonnummer prüfen mit internationaler Unterstützung
+    $phone_pattern = '/^[+]?[\d\s\-\(\)\.]{5,20}$/';
+    if (preg_match($phone_pattern, trim($value))) {
+        return 'phone';
+    }
+    
+    // Auf IP-Adresse prüfen
+    if (filter_var($value, FILTER_VALIDATE_IP)) {
+        return 'ip';
+    }
+    
+    // Auf JSON prüfen
+    if ((substr($value, 0, 1) == '{' && substr($value, -1) == '}') || 
+        (substr($value, 0, 1) == '[' && substr($value, -1) == ']')) {
+        json_decode($value);
+        if (json_last_error() == JSON_ERROR_NONE) {
+            return 'json';
+        }
+    }
+    
+    // Standard ist String
+    return 'string';
+}
+
+/**
+ * Optimierte CSV-Indexierung mit besserer Fehlerbehandlung
+ */
+function indexCSVData($file_path, $file_name, $schema_info) {
+    $start_time = microtime(true);
+    logSystem("Starte Datenindexierung für $file_name", 'system');
+    
+    $indexing_stats = ['rows' => 0, 'values' => 0, 'errors' => 0];
+    
+    // Spalteninfo aus Schema erhalten
+    $columns = array_column($schema_info['columns'], 'name');
+    
+    // Für ID-Tracking vorbereiten
+    $id_columns = isset($schema_info['id_columns']) ? $schema_info['id_columns'] : [];
+    
+    // Trennzeichen aus Schema holen
+    $delimiter = isset($schema_info['delimiter']) ? $schema_info['delimiter'] : ',';
+    
+    // Datei für Streaming-Verarbeitung öffnen
+    $handle = @fopen($file_path, 'r');
+    if (!$handle) {
+        throw new Exception("Konnte Datei für Indexierung nicht öffnen: $file_path");
+    }
+    
+    // Header-Zeile überspringen
+    fgetcsv($handle, 0, $delimiter);
+    
+    // Dateiindex initialisieren, falls nötig
+    if (!isset($_SESSION['file_index'][$file_name])) {
+        $_SESSION['file_index'][$file_name] = [];
+    }
+    
+    // Zeilenweise verarbeiten mit Fehlerbehandlung
+    $row_index = 0;
+    
+    while (true) {
+        // Robustes CSV-Parsing mit Fehlerbehandlung
+        try {
+            $row = fgetcsv($handle, 0, $delimiter);
+            if ($row === false) {
+                break; // Ende der Datei erreicht
+            }
+            
+            $row_data = [];
+            $indexing_stats['rows']++;
+            
+            // Prüfen auf ungültige Zeilenlänge
+            if (count($row) == 1 && empty($row[0])) {
+                continue; // Leere Zeile überspringen
+            }
+            
+            // Jede Spalte verarbeiten
+            foreach ($columns as $col_index => $col_name) {
+                // Überspringen, wenn die Spalte in dieser Zeile nicht existiert
+                if (!isset($row[$col_index])) {
+                    $row_data[$col_name] = ''; // Leerer Wert für fehlende Spalte
+                    continue;
+                }
+                
+                $value = $row[$col_index];
+                $row_data[$col_name] = $value;
+                
+                // Nicht-leere Werte indexieren
+                if (!empty($value)) {
+                    $indexing_stats['values']++;
+                    
+                    // Optimierte Mehrebenen-Indexierung
+                    if (!isset($_SESSION['value_index'][$value])) {
+                        $_SESSION['value_index'][$value] = [];
+                    }
+                    $_SESSION['value_index'][$value][] = [
+                        'file' => $file_name,
+                        'row' => $row_index,
+                        'column' => $col_name
+                    ];
+                    
+                    // IDs für Entitätsauflösung verfolgen
+                    if (in_array($col_name, $id_columns)) {
+                        if (!isset($_SESSION['id_registry'][$col_name])) {
+                            $_SESSION['id_registry'][$col_name] = [];
+                        }
+                        $_SESSION['id_registry'][$col_name][$value] = [
+                            'file' => $file_name,
+                            'row' => $row_index
+                        ];
+                    }
+                }
+            }
+            
+            // Zeile im Dateiindex speichern
+            $_SESSION['file_index'][$file_name][$row_index] = $row_data;
+            $row_index++;
+            
+            // Periodische Speicherbereinigung für sehr große Dateien
+            if ($indexing_stats['rows'] % 50000 == 0) {
+                gc_collect_cycles();
+                logSystem("{$indexing_stats['rows']} Zeilen in $file_name verarbeitet", 'performance');
+            }
+        } catch (Exception $e) {
+            $indexing_stats['errors']++;
+            logSystem("Fehler beim Verarbeiten von Zeile $row_index in $file_name: " . $e->getMessage(), 'error');
+            
+            // Maximal 100 Fehler zulassen, dann abbrechen
+            if ($indexing_stats['errors'] > 100) {
+                logSystem("Zu viele Fehler, Verarbeitung abgebrochen für $file_name", 'error');
+                break;
+            }
+            
+            // Fortfahren mit der nächsten Zeile
+            continue;
+        }
+    }
+    
+    fclose($handle);
+    
+    $end_time = microtime(true);
+    logSystem("Datenindexierung abgeschlossen für $file_name in " . round(($end_time - $start_time) * 1000) . " ms", 
+             'performance', ['rows' => $indexing_stats['rows'], 'values' => $indexing_stats['values']]);
+    
+    return $indexing_stats;
+}
+
+/**
+ * Intelligente Beziehungserkennung zwischen Tabellen
+ */
+function discoverRelationships($file_name, $schema_info) {
+    $start_time = microtime(true);
+    logSystem("Beziehungen für $file_name erkennen", 'system');
+    
+    $relationships = [];
+    $table_name = pathinfo($file_name, PATHINFO_FILENAME);
+    
+    // Spalten extrahieren, die Fremdschlüssel sein könnten mit erweiterten Mustern
+    $potential_fk_columns = [];
+    
+    // ID-Spalten aus dem Schema
+    if (isset($schema_info['id_columns'])) {
+        $potential_fk_columns = array_merge($potential_fk_columns, $schema_info['id_columns']);
+    }
+    
+    // Spalten mit typischen FK-Mustern
+    if (isset($schema_info['data_types'])) {
+        foreach (array_keys($schema_info['data_types']) as $col) {
+            // Typische FK-Muster: endet mit Id, _id, _key, oder enthält "ref"
+            if (preg_match('/.*[Ii][Dd]$/', $col) || 
+                preg_match('/.*_id$/i', $col) || 
+                preg_match('/.*[Kk]ey$/', $col) || 
+                preg_match('/.*[Rr]ef.*/', $col)) {
+                $potential_fk_columns[] = $col;
+            }
+        }
+    }
+    
+    // Duplikate entfernen
+    $potential_fk_columns = array_unique($potential_fk_columns);
+    
+    // Beziehungen zu anderen Tabellen prüfen
+    foreach ($_SESSION['schema_registry'] as $other_file => $other_schema) {
+        if ($other_file === $file_name) continue;
+        
+        $other_table = pathinfo($other_file, PATHINFO_FILENAME);
+        
+        // Prüfen, ob eine direkte ID-Beziehung besteht
+        $direct_match = false;
+        
+        // Nach Spaltennamen-Übereinstimmungen suchen, die auf Beziehungen hindeuten
+        foreach ($potential_fk_columns as $fk_column) {
+            // Prüfen, ob diese Spalte auf einen Primärschlüssel in der anderen Tabelle verweisen könnte
+            $singular_other_table = rtrim($other_table, 's'); // Pluralformen behandeln
+            
+            // Erweiterte Muster für FK-Spalten
+            $patterns = [
+                '/' . preg_quote($other_table, '/') . 'Id$/i',
+                '/' . preg_quote($singular_other_table, '/') . 'Id$/i',
+                '/' . preg_quote($other_table, '/') . '_id$/i',
+                '/' . preg_quote($singular_other_table, '/') . '_id$/i',
+                '/' . preg_quote($other_table, '/') . 'Key$/i',
+                '/' . preg_quote($singular_other_table, '/') . 'Key$/i',
+                '/' . preg_quote($other_table, '/') . 'Ref$/i',
+                '/' . preg_quote($singular_other_table, '/') . 'Ref$/i'
+            ];
+            
+            $pattern_matched = false;
+            foreach ($patterns as $pattern) {
+                if (preg_match($pattern, $fk_column)) {
+                    $pattern_matched = true;
+                    break;
+                }
+            }
+            
+            if ($pattern_matched) {
+                // Potenzielle Ziel-ID-Spalte in der anderen Tabelle bestimmen
+                $to_column = 'Id'; // Standard
+                
+                // In der anderen Tabelle nach einer ID-Spalte suchen
+                if (!empty($other_schema['id_columns'])) {
+                    $to_column = $other_schema['id_columns'][0];
+                }
+                
+                $relationships[] = [
+                    'from_table' => $table_name,
+                    'to_table' => $other_table,
+                    'from_column' => $fk_column,
+                    'to_column' => $to_column,
+                    'confidence' => 0.9,
+                    'relationship_type' => 'many_to_one'
+                ];
+                $direct_match = true;
+            }
+        }
+        
+        // Wenn keine direkte Übereinstimmung gefunden wurde, auf gemeinsame Werte zwischen ID-Spalten prüfen
+        if (!$direct_match && !empty($other_schema['id_columns'])) {
+            foreach ($potential_fk_columns as $fk_column) {
+                foreach ($other_schema['id_columns'] as $other_id_column) {
+                    // Auf Wertüberlappung zwischen Spalten prüfen
+                    $sample_values = getSampleValues($file_name, $fk_column, 10);
+                    $match_count = 0;
+                    
+                    foreach ($sample_values as $value) {
+                        if (hasValue($other_file, $other_id_column, $value)) {
+                            $match_count++;
+                        }
+                    }
+                    
+                    if ($match_count > 0) {
+                        $confidence = min(0.95, $match_count / max(1, count($sample_values)));
+                        $relationships[] = [
+                            'from_table' => $table_name,
+                            'to_table' => $other_table,
+                            'from_column' => $fk_column,
+                            'to_column' => $other_id_column,
+                            'confidence' => $confidence,
+                            'relationship_type' => 'many_to_one',
+                            'match_count' => $match_count,
+                            'sample_size' => count($sample_values)
+                        ];
+                    }
+                }
+            }
+        }
+    }
+    
+    $end_time = microtime(true);
+    logSystem(count($relationships) . " potenzielle Beziehungen für $file_name in " . 
+             round(($end_time - $start_time) * 1000) . " ms entdeckt", 'performance');
+    
+    return $relationships;
+}
+
+/**
+ * Beispielwerte aus einer bestimmten Spalte abrufen
+ */
+function getSampleValues($file_name, $column_name, $limit = 10) {
+    $values = [];
+    $counter = 0;
+    
+    if (!isset($_SESSION['file_index'][$file_name])) {
+        return $values;
+    }
+    
+    foreach ($_SESSION['file_index'][$file_name] as $row) {
+        if (isset($row[$column_name]) && !empty($row[$column_name])) {
+            $values[] = $row[$column_name];
+            $counter++;
+            
+            if ($counter >= $limit) {
+                break;
+            }
+        }
+    }
+    
+    return $values;
+}
+
+/**
+ * Prüfen, ob ein bestimmter Wert in einer Spalte existiert
+ */
+function hasValue($file_name, $column_name, $value) {
+    if (!isset($_SESSION['file_index'][$file_name])) {
+        return false;
+    }
+    
+    foreach ($_SESSION['file_index'][$file_name] as $row) {
+        if (isset($row[$column_name]) && strcasecmp($row[$column_name], $value) === 0) {
+            return true;
+        }
+    }
+    
+    return false;
+}
+
+/**
+ * Entitätsbeziehungsgraph basierend auf erkannten Beziehungen erstellen
+ */
+function buildEntityGraph($relationships) {
+    $start_time = microtime(true);
+    logSystem("Entitätsbeziehungsgraph erstellen", 'system');
+    
+    // Graphstruktur initialisieren
+    $_SESSION['entity_graph'] = [
+        'nodes' => [],
+        'edges' => []
+    ];
+    
+    // Knoten für jede Tabelle hinzufügen
+    foreach ($_SESSION['uploaded_files'] as $file) {
+        $table_name = pathinfo($file, PATHINFO_FILENAME);
+        $_SESSION['entity_graph']['nodes'][$table_name] = [
+            'file' => $file,
+            'type' => 'table',
+            'columns' => isset($_SESSION['schema_registry'][$file]) ? 
+                         array_column($_SESSION['schema_registry'][$file]['columns'], 'name') : [],
+            'row_count' => isset($_SESSION['file_index'][$file]) ? count($_SESSION['file_index'][$file]) : 0
+        ];
+    }
+    
+    // Kanten für Beziehungen hinzufügen
+    foreach ($relationships as $rel) {
+        if (!isset($rel['from_table']) || !isset($rel['to_table']) || 
+            !isset($rel['from_column']) || !isset($rel['to_column'])) {
+            continue; // Ungültiges Beziehungsobjekt überspringen
+        }
+        
+        $from = $rel['from_table'];
+        $to = $rel['to_table'];
+        $edge_key = "$from|{$rel['from_column']}|$to|{$rel['to_column']}";
+        
+        // Beziehung nur hinzufügen, wenn Quell- und Zieltabelle existieren
+        if (isset($_SESSION['entity_graph']['nodes'][$from]) && 
+            isset($_SESSION['entity_graph']['nodes'][$to])) {
+            
+            $_SESSION['entity_graph']['edges'][$edge_key] = [
+                'from' => $from,
+                'to' => $to,
+                'from_column' => $rel['from_column'],
+                'to_column' => $rel['to_column'],
+                'confidence' => isset($rel['confidence']) ? $rel['confidence'] : 0.5,
+                'type' => isset($rel['relationship_type']) ? $rel['relationship_type'] : 'many_to_one'
+            ];
+        }
+    }
+    
+    $end_time = microtime(true);
+    $node_count = count($_SESSION['entity_graph']['nodes']);
+    $edge_count = count($_SESSION['entity_graph']['edges']);
+    
+    logSystem("Entitätsgraph mit $node_count Knoten und $edge_count Kanten in " . 
+             round(($end_time - $start_time) * 1000) . " ms erstellt", 'performance');
+    
+    return true;
+}
+
+// -------------------- QUERSCHNITT-FUNKTIONEN ---------------------
+
+/**
+ * Verbesserte Querschnittsalgorithmus-Funktion
+ */
+function createQuantumCrossSection($search_value) {
+    $start_time = microtime(true);
+    $memory_before = memory_get_usage(true);
+    logSystem("Starte Querschnitt für: $search_value", 'performance');
+    
+    // Umfassende Statistiken für Prozessüberwachung
+    $stats = [
+        'start_time' => $start_time,
+        'search_value' => $search_value,
+        'iterations' => 0,
+        'nodes_visited' => 0,
+        'max_depth' => 3,  // Maximale Traversierungstiefe
+        'values_processed' => 0,
+        'rows_found' => 0,
+        'hash_hits' => 0,
+        'processing_times' => [],
+        'tables_analyzed' => [],
+        'relationship_paths' => [],
+        'relevance_distribution' => []
+    ];
+    
+    try {
+        // Suchparameter validieren
+        if (empty($search_value) || strlen($search_value) < 2) {
+            throw new Exception("Suchbegriff zu kurz oder leer. Bitte geben Sie mindestens 2 Zeichen ein.");
+        }
+        
+        // PHASE 1: Umfassende Suche
+        logSystem("Phase 1: Initiale Suche nach '$search_value'", 'system');
+        $initial_rows = findInitialRows($search_value, $stats);
+        
+        if (empty($initial_rows)) {
+            logSystem("Keine Treffer gefunden für: $search_value", 'warning');
+            return [
+                'success' => false,
+                'message' => "Keine Daten für '$search_value' gefunden. Versuchen Sie einen anderen Suchbegriff.",
+                'data' => [],
+                'stats' => $stats
+            ];
+        }
+        
+        $initial_count = count($initial_rows);
+        logSystem("Initiale Suche fand $initial_count Zeilen", 'success', ['rows' => $initial_count]);
+        
+        // PHASE 2: Querschnitt mit Traversierung erstellen
+        logSystem("Phase 2: Querschnitt erstellen", 'system');
+        $traversal_start = microtime(true);
+        
+        // Ergebnismenge und Tracking initialisieren
+        $consolidated_data = [];     // Endgültige Ergebnisdaten
+        $processed_nodes = [];       // Verarbeitete Knoten verfolgen
+        $entity_ids = [];            // Entitäts-IDs für Querverweise
+        $relevance_scores = [];      // Relevanz für Sortierung
+        $path_records = [];          // Traversierungspfade
+        
+        // Initial gefundene Zeilen verarbeiten
+        foreach ($initial_rows as $row_info) {
+            if (!isset($row_info['file']) || !isset($row_info['row'])) continue;
+            
+            $file = $row_info['file'];
+            $row_index = $row_info['row'];
+            $stats['nodes_visited']++;
+            
+            // Überspringen, wenn bereits verarbeitet
+            $node_key = "$file:$row_index";
+            if (isset($processed_nodes[$node_key])) continue;
+            $processed_nodes[$node_key] = true;
+            
+            if (isset($_SESSION['file_index'][$file][$row_index])) {
+                $row_data = $_SESSION['file_index'][$file][$row_index];
+                $table_name = pathinfo($file, PATHINFO_FILENAME);
+                
+                // Zeilenrelevanz berechnen
+                $relevance = calculateRowRelevance($row_data, $search_value);
+                $relevance_scores["$file:$row_index"] = $relevance;
+                $stats['relevance_distribution'][] = $relevance;
+                
+                // Zeile in Ergebnismenge speichern
+                if (!isset($consolidated_data[$file])) {
+                    $consolidated_data[$file] = [];
+                    $stats['tables_analyzed'][] = $file;
+                }
+                $consolidated_data[$file][$row_index] = $row_data;
+                $stats['rows_found']++;
+                
+                // IDs und potenzielle Beziehungswerte extrahieren
+                foreach ($row_data as $column => $value) {
+                    if (empty($value)) continue;
+                    
+                    // Als Entitäts-ID verfolgen, wenn es wie ein ID-Feld aussieht
+                    if (preg_match('/(^|_)[Ii][Dd]$/', $column) || 
+                        $column === 'Email' || 
+                        $column === 'PhoneNumber') {
+                        $entity_ids[$value] = [
+                            'source_file' => $file,
+                            'source_row' => $row_index,
+                            'source_column' => $column
+                        ];
+                    }
+                }
+                
+                // Traversierungspfad aufzeichnen
+                $path_records[] = [
+                    'table' => $table_name,
+                    'row_id' => $row_index,
+                    'depth' => 0,
+                    'relevance' => $relevance,
+                    'matched_value' => $search_value
+                ];
+                
+                // Rekursiv verwandte Entitäten erkunden
+                exploreRelatedEntities($table_name, $row_data, $consolidated_data, $processed_nodes, 
+                                      $entity_ids, $relevance_scores, $path_records, $stats, 1);
+            }
+        }
+        
+        $traversal_end = microtime(true);
+        $stats['processing_times']['traversal'] = $traversal_end - $traversal_start;
+        
+        // PHASE 3: Ergebnismenge optimieren
+        logSystem("Phase 3: Ergebnismenge optimieren", 'system');
+        $refinement_start = microtime(true);
+        
+        // Ergebnisse nach Relevanz sortieren
+        $sorted_results = sortResultsByRelevance($consolidated_data, $relevance_scores);
+        
+        $refinement_end = microtime(true);
+        $stats['processing_times']['refinement'] = $refinement_end - $refinement_start;
+        
+        // Gesamtstatistiken berechnen
+        $total_rows = 0;
+        $file_stats = [];
+        
+        foreach ($sorted_results as $file => $rows) {
+            $file_stats[] = "$file: " . count($rows) . " Zeilen";
+            $total_rows += count($rows);
+        }
+        
+        $end_time = microtime(true);
+        $duration = $end_time - $start_time;
+        $memory_after = memory_get_usage(true);
+        $memory_used = $memory_after - $memory_before;
+        
+        logSystem("Querschnitt abgeschlossen: $total_rows Zeilen in " . round($duration*1000) . " ms", 
+                 'performance', ['tables' => count($file_stats), 'memory' => formatBytes($memory_used)]);
+        
+        // Endergebnis generieren
+        $result = [
+            'success' => true,
+            'message' => "Querschnitt für '$search_value' mit $total_rows Zeilen aus " . 
+                        count($file_stats) . " Tabellen erstellt",
+            'data' => $sorted_results,
+            'table_stats' => $file_stats,
+            'stats' => [
+                'duration' => $duration,
+                'total_rows' => $total_rows,
+                'tables_used' => count($file_stats),
+                'initial_matches' => $initial_count,
+                'memory_used' => $memory_used,
+                'traversal_paths' => array_slice($path_records, 0, 50), // Auf die ersten 50 beschränken
+                'avg_relevance' => !empty($stats['relevance_distribution']) ? 
+                                   array_sum($stats['relevance_distribution']) / count($stats['relevance_distribution']) : 0,
+                'iterations' => $stats['iterations']
+            ],
+            'original_value' => $search_value
+        ];
+        
+        return $result;
+    } catch (Exception $e) {
+        logSystem("Fehler im Querschnitt: " . $e->getMessage(), 'error');
+        
+        return [
+            'success' => false,
+            'message' => "Fehler: " . $e->getMessage(),
+            'data' => [],
+            'stats' => $stats
+        ];
+    }
+}
+
+/**
+ * Traversierung verwandter Entitäten
+ */
+function exploreRelatedEntities($table_name, $row_data, &$consolidated_data, &$processed_nodes, 
+                               &$entity_ids, &$relevance_scores, &$path_records, &$stats, $depth) {
+    // Stoppen, wenn wir die maximale Tiefe erreicht haben
+    if ($depth > $stats['max_depth']) {
+        return;
+    }
+    
+    $stats['iterations']++;
+    
+    // Alle potenziellen Beziehungskanten aus dem Entitätsgraphen abrufen
+    if (!isset($_SESSION['entity_graph']) || 
+        !isset($_SESSION['entity_graph']['edges']) || 
+        empty($_SESSION['entity_graph']['edges'])) {
+        return;
+    }
+    
+    // Jede Spalte in der aktuellen Zeile für Beziehungstraversierung verarbeiten
+    foreach ($row_data as $column => $value) {
+        if (empty($value)) continue;
+        
+        // Nach ausgehenden Beziehungen suchen
+        foreach ($_SESSION['entity_graph']['edges'] as $edge_key => $edge) {
+            // Überspringen, wenn die Kante nicht von dieser Tabelle oder Spalte stammt
+            if ($edge['from'] !== $table_name || $edge['from_column'] !== $column) {
+                continue;
+            }
+            
+            // Nach dem Zielwert in der Zieltabelle suchen
+            $target_table = $edge['to'];
+            $target_column = $edge['to_column'];
+            $target_file = findFileByTableName($target_table);
+            
+            if (!$target_file) continue;
+            
+            // Zeilen finden, die diesen Wert in der Zielspalte haben
+            $target_rows = findRowsByColumnValue($target_file, $target_column, $value);
+            
+            foreach ($target_rows as $target_row_index) {
+                // Überspringen, wenn bereits verarbeitet
+                $node_key = "$target_file:$target_row_index";
+                if (isset($processed_nodes[$node_key])) continue;
+                $processed_nodes[$node_key] = true;
+                
+                $stats['nodes_visited']++;
+                
+                if (isset($_SESSION['file_index'][$target_file][$target_row_index])) {
+                    $target_row_data = $_SESSION['file_index'][$target_file][$target_row_index];
+                    
+                    // Relevanz berechnen (nimmt mit der Tiefe ab)
+                    $depth_factor = pow(0.8, $depth); // Relevanz mit Tiefe verringern
+                    $base_relevance = 0.7; // Basisrelevanz für Graphtraversierung
+                    $relevance = $base_relevance * $depth_factor;
+                    $relevance_scores[$node_key] = $relevance;
+                    
+                    // Zur Ergebnismenge hinzufügen
+                    if (!isset($consolidated_data[$target_file])) {
+                        $consolidated_data[$target_file] = [];
+                        $stats['tables_analyzed'][] = $target_file;
+                    }
+                    $consolidated_data[$target_file][$target_row_index] = $target_row_data;
+                    $stats['rows_found']++;
+                    
+                    // Traversierungspfad aufzeichnen
+                    $path_records[] = [
+                        'table' => $target_table,
+                        'row_id' => $target_row_index,
+                        'depth' => $depth,
+                        'source_table' => $table_name,
+                        'relationship' => "$column -> $target_column",
+                        'matched_value' => $value,
+                        'relevance' => $relevance
+                    ];
+                    
+                    // Traversierung fortsetzen (rekursiv)
+                    exploreRelatedEntities($target_table, $target_row_data, $consolidated_data, 
+                                          $processed_nodes, $entity_ids, $relevance_scores, 
+                                          $path_records, $stats, $depth + 1);
+                }
+            }
+        }
+        
+        // Nach eingehenden Beziehungen suchen
+        foreach ($_SESSION['entity_graph']['edges'] as $edge_key => $edge) {
+            // Überspringen, wenn die Kante nicht auf diese Tabelle oder Spalte zeigt
+            if ($edge['to'] !== $table_name || $edge['to_column'] !== $column) {
+                continue;
+            }
+            
+            // Nach dem Quellwert in der Quelltabelle suchen
+            $source_table = $edge['from'];
+            $source_column = $edge['from_column'];
+            $source_file = findFileByTableName($source_table);
+            
+            if (!$source_file) continue;
+            
+            // Zeilen in der Quelltabelle finden
+            $source_rows = findRowsByColumnValue($source_file, $source_column, $value);
+            
+            foreach ($source_rows as $source_row_index) {
+                // Überspringen, wenn bereits verarbeitet
+                $node_key = "$source_file:$source_row_index";
+                if (isset($processed_nodes[$node_key])) continue;
+                $processed_nodes[$node_key] = true;
+                
+                $stats['nodes_visited']++;
+                
+                if (isset($_SESSION['file_index'][$source_file][$source_row_index])) {
+                    $source_row_data = $_SESSION['file_index'][$source_file][$source_row_index];
+                    
+                    // Relevanz berechnen (nimmt mit der Tiefe ab)
+                    $depth_factor = pow(0.8, $depth);
+                    $base_relevance = 0.7;
+                    $relevance = $base_relevance * $depth_factor;
+                    $relevance_scores[$node_key] = $relevance;
+                    
+                    // Zur Ergebnismenge hinzufügen
+                    if (!isset($consolidated_data[$source_file])) {
+                        $consolidated_data[$source_file] = [];
+                        $stats['tables_analyzed'][] = $source_file;
+                    }
+                    $consolidated_data[$source_file][$source_row_index] = $source_row_data;
+                    $stats['rows_found']++;
+                    
+                    // Traversierungspfad aufzeichnen
+                    $path_records[] = [
+                        'table' => $source_table,
+                        'row_id' => $source_row_index,
+                        'depth' => $depth,
+                        'source_table' => $table_name,
+                        'relationship' => "$column <- $source_column",
+                        'matched_value' => $value,
+                        'relevance' => $relevance
+                    ];
+                    
+                    // Traversierung fortsetzen (rekursiv)
+                    exploreRelatedEntities($source_table, $source_row_data, $consolidated_data, 
+                                          $processed_nodes, $entity_ids, $relevance_scores, 
+                                          $path_records, $stats, $depth + 1);
+                }
+            }
+        }
+        
+        // Direkte wertbasierte Übereinstimmung
+        if (isset($_SESSION['value_index'][$value])) {
+            foreach ($_SESSION['value_index'][$value] as $location) {
+                $match_file = $location['file'];
+                $match_row = $location['row'];
+                $match_column = $location['column'];
+                
+                // Selbstreferenzen und bereits verarbeitete Knoten überspringen
+                $node_key = "$match_file:$match_row";
+                if (($match_file === pathinfo($table_name, PATHINFO_BASENAME) && 
+                     $match_row === array_search($row_data, $_SESSION['file_index'][$match_file])) || 
+                    isset($processed_nodes[$node_key])) {
+                    continue;
+                }
+                
+                $processed_nodes[$node_key] = true;
+                $stats['nodes_visited']++;
+                
+                if (isset($_SESSION['file_index'][$match_file][$match_row])) {
+                    $match_row_data = $_SESSION['file_index'][$match_file][$match_row];
+                    $match_table = pathinfo($match_file, PATHINFO_FILENAME);
+                    
+                    // Relevanz berechnen
+                    $depth_factor = pow(0.7, $depth);
+                    $value_relevance = 0.6; // Basisrelevanz
+                    $relevance = $value_relevance * $depth_factor;
+                    $relevance_scores[$node_key] = $relevance;
+                    
+                    // Zur Ergebnismenge hinzufügen
+                    if (!isset($consolidated_data[$match_file])) {
+                        $consolidated_data[$match_file] = [];
+                        $stats['tables_analyzed'][] = $match_file;
+                    }
+                    $consolidated_data[$match_file][$match_row] = $match_row_data;
+                    $stats['rows_found']++;
+                    
+                    // Traversierungspfad aufzeichnen
+                    $path_records[] = [
+                        'table' => $match_table,
+                        'row_id' => $match_row,
+                        'depth' => $depth,
+                        'source_table' => $table_name,
+                        'relationship' => "Wertübereinstimmung: $value",
+                        'matched_value' => $value,
+                        'relevance' => $relevance
+                    ];
+                    
+                    // Traversierung nur fortsetzen, wenn Tiefe erlaubt
+                    if ($depth < $stats['max_depth'] - 1 && $relevance > 0.2) {
+                        exploreRelatedEntities($match_table, $match_row_data, $consolidated_data, 
+                                              $processed_nodes, $entity_ids, $relevance_scores, 
+                                              $path_records, $stats, $depth + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Datei nach Tabellennamen finden
+ */
+function findFileByTableName($table_name) {
+    foreach ($_SESSION['uploaded_files'] as $file) {
+        if (pathinfo($file, PATHINFO_FILENAME) === $table_name) {
+            return $file;
+        }
+    }
+    return null;
+}
+
+/**
+ * Zeilen nach Spaltenwert finden mit verbesserter Suche
+ */
+function findRowsByColumnValue($file, $column, $value) {
+    $matching_rows = [];
+    
+    if (!isset($_SESSION['file_index'][$file])) {
+        return $matching_rows;
+    }
+    
+    foreach ($_SESSION['file_index'][$file] as $row_index => $row) {
+        if (isset($row[$column])) {
+            // Standardmäßig exakte Übereinstimmung
+            if (strcasecmp($row[$column], $value) === 0) {
+                $matching_rows[] = $row_index;
+            }
+            // Für numerische Werte auch prüfen, ob der Wert numerisch äquivalent ist
+            else if (is_numeric($row[$column]) && is_numeric($value) && 
+                    (float)$row[$column] === (float)$value) {
+                $matching_rows[] = $row_index;
+            }
+        }
+    }
+    
+    return $matching_rows;
+}
+
+/**
+ * Ergebnisse nach Relevanz sortieren
+ */
+function sortResultsByRelevance($consolidated_data, $relevance_scores) {
+    $sorted_results = [];
+    
+    foreach ($consolidated_data as $file => $rows) {
+        $sorted_results[$file] = [];
+        
+        // Sortierbare Array erstellen
+        $sortable = [];
+        foreach ($rows as $row_index => $row_data) {
+            $relevance = isset($relevance_scores["$file:$row_index"]) ? 
+                        $relevance_scores["$file:$row_index"] : 0;
+            $sortable[] = [
+                'row_index' => $row_index,
+                'row_data' => $row_data,
+                'relevance' => $relevance
+            ];
+        }
+        
+        // Nach Relevanz sortieren (absteigend)
+        usort($sortable, function($a, $b) {
+            return $b['relevance'] <=> $a['relevance'];
+        });
+        
+        // Sortiertes Ergebnis neu aufbauen
+        foreach ($sortable as $item) {
+            $sorted_results[$file][$item['row_index']] = $item['row_data'];
+        }
+    }
+    
+    return $sorted_results;
+}
+
+/**
+ * Verbesserte Relevanzberechnung mit mehr Faktoren
+ */
+function calculateRowRelevance($row, $search_value) {
+    $relevance = 0.0;
+    $exact_match = false;
+    $partial_match = false;
+    
+    // Wichtige Felder mit Gewichtsmodifikatoren
+    $field_weights = [
+        'Email' => 1.5,
+        'PhoneNumber' => 1.5,
+        'FirstName' => 1.2,
+        'LastName' => 1.2,
+        'Name' => 1.2,
+        'Id' => 1.3,
+        'LeadId' => 1.3,
+        'ContactId' => 1.3,
+        'CustomerId' => 1.3,
+        'CompanyName' => 1.2,
+        'Company' => 1.2,
+        'Title' => 0.8,
+        'Address' => 0.7
+    ];
+    
+    // Standardgewicht
+    $default_weight = 0.5;
+    
+    // Übereinstimmungstypen mit Werten
+    $match_scores = [
+        'exact' => 1.0,       // Exakte Übereinstimmung
+        'start' => 0.8,       // Beginnt mit Suchwert
+        'contains' => 0.6,    // Enthält Suchwert
+        'similar' => 0.4      // Ähnlich
+    ];
+    
+    // Suchwert vorbereiten
+    $search_lower = mb_strtolower(trim($search_value));
+    $search_len = mb_strlen($search_lower);
+    
+    // Spezielle Typen erkennen
+    $is_email = filter_var($search_value, FILTER_VALIDATE_EMAIL);
+    $email_parts = $is_email ? explode('@', $search_lower) : [];
+    
+    $is_phone = preg_match('/^[+\d\s\-\(\)]{5,20}$/', $search_value);
+    $phone_digits = $is_phone ? preg_replace('/[^\d]/', '', $search_value) : '';
+    
+    // Jedes Feld auswerten
+    foreach ($row as $field => $value) {
+        if (empty($value)) continue;
+        
+        // Feldgewicht abrufen
+        $weight = isset($field_weights[$field]) ? $field_weights[$field] : $default_weight;
+        
+        // In String konvertieren
+        $value = (string)$value;
+        $value_lower = mb_strtolower(trim($value));
+        $value_len = mb_strlen($value_lower);
+        
+        // Übereinstimmungswert initialisieren
+        $field_match_score = 0;
+        
+        // Exakte Übereinstimmung
+        if ($value_lower === $search_lower) {
+            $field_match_score = $match_scores['exact'];
+            $exact_match = true;
+        } 
+        // Beginnt mit
+        else if (mb_strpos($value_lower, $search_lower) === 0) {
+            $field_match_score = $match_scores['start'];
+            $partial_match = true;
+        }
+        // Enthält
+        else if (mb_strpos($value_lower, $search_lower) !== false) {
+            $field_match_score = $match_scores['contains'];
+            $partial_match = true;
+        }
+        // E-Mail-Benutzername
+        else if ($is_email && isset($email_parts[0]) && mb_strpos($value_lower, $email_parts[0]) !== false) {
+            $field_match_score = $match_scores['contains'] * 0.9;
+            $partial_match = true;
+        }
+        // Telefonnummer Fuzzy-Match
+        else if ($is_phone && !empty($phone_digits) && mb_strpos(preg_replace('/[^\d]/', '', $value), $phone_digits) !== false) {
+            $field_match_score = $match_scores['contains'] * 0.9;
+            $partial_match = true;
+        }
+        // Ähnlichkeitsprüfung (Levenshtein)
+        else if ($search_len <= 50 && $value_len <= 50) {
+            $lev = levenshtein($search_lower, $value_lower);
+            $max_len = max($search_len, $value_len);
+            
+            if ($max_len > 0) {
+                $similarity = 1 - ($lev / $max_len);
+                if ($similarity > 0.7) { // Nur bei hoher Ähnlichkeit
+                    $field_match_score = $match_scores['similar'] * $similarity;
+                    $partial_match = true;
+                }
+            }
+        }
+        
+        // Gewichteten Wert zur Gesamtrelevanz hinzufügen
+        $relevance += $field_match_score * $weight;
+    }
+    
+    // Relevanzmodifikatoren anwenden
+    if ($exact_match) {
+        $relevance *= 1.5;  // Boost für exakte Übereinstimmung
+    }
+    else if ($partial_match) {
+        $relevance *= 1.2;  // Kleinerer Boost für teilweise Übereinstimmung
+    }
+    else {
+        $relevance = max(0.1, $relevance);  // Mindestmaß an Relevanz
+    }
+    
+    // Auf 0-1 Bereich normalisieren
+    return min(1.0, $relevance);
+}
+
+/**
+ * Verbesserte initiale Zeilenfindung mit Fuzzy-Matching
+ */
+function findInitialRows($search_value, &$stats) {
+    $start_time = microtime(true);
+    logSystem("Suche initiale Zeilen für: $search_value", 'system');
+    
+    $found_rows = [];
+    
+    // STRATEGIE 1: Exakte Übereinstimmung (Hash-Lookup)
+    if (isset($_SESSION['value_index'][$search_value])) {
+        $stats['hash_hits']++;
+        $found_rows = $_SESSION['value_index'][$search_value];
+        logSystem("Exakte Übereinstimmung gefunden für: '$search_value' (" . count($found_rows) . " Zeilen)", 'success');
+        
+        $stats['processing_times']['exact_lookup'] = microtime(true) - $start_time;
+        return $found_rows;
+    }
+    
+    // STRATEGIE 2: Fuzzy-Suche
+    logSystem("Keine exakte Übereinstimmung, starte Fuzzy-Suche für: '$search_value'", 'info');
+    
+    // Konfidenz-Kategorien
+    $very_high_confidence = [];   // >90% Vertrauen
+    $high_confidence = [];        // 70-90% Vertrauen
+    $medium_confidence = [];      // 40-70% Vertrauen
+    $low_confidence = [];         // 20-40% Vertrauen
+    
+    // Suchwert für spezielle Behandlung vorbereiten
+    $is_email = filter_var($search_value, FILTER_VALIDATE_EMAIL);
+    $email_parts = $is_email ? explode('@', $search_value) : [];
+    
+    $is_phone = preg_match('/^[+\d\s\-\(\)]{5,20}$/', $search_value);
+    $phone_digits = $is_phone ? preg_replace('/[^\d]/', '', $search_value) : '';
+    
+    // Wichtige Spalten für Priorisierung
+    $important_columns = [
+        'Email', 'PhoneNumber', 'FirstName', 'LastName', 'Name', 
+        'Id', 'LeadId', 'ContactId', 'CustomerId', 'CompanyName'
+    ];
+    
+    // STRATEGIE 2.1: E-Mail-spezifische Suche
+    if ($is_email && !empty($email_parts[0])) {
+        $username = $email_parts[0];
+        $domain = isset($email_parts[1]) ? $email_parts[1] : '';
+        
+        // Nach E-Mail-Benutzernamen suchen
+        foreach ($_SESSION['uploaded_files'] as $file) {
+            if (!isset($_SESSION['schema_registry'][$file])) continue;
+            
+            $schema = $_SESSION['schema_registry'][$file];
+            $possible_email_columns = array_filter(array_keys($schema['data_types']), function($col) {
+                return $col === 'Email' || 
+                       $col === 'EmailAddress' ||
+                       stripos($col, 'email') !== false;
+            });
+            
+            foreach ($possible_email_columns as $email_column) {
+                if (!isset($_SESSION['file_index'][$file])) continue;
+                
+                foreach ($_SESSION['file_index'][$file] as $row_index => $row) {
+                    if (!isset($row[$email_column]) || empty($row[$email_column])) continue;
+                    
+                    $email_value = $row[$email_column];
+                    $email_value_parts = explode('@', strtolower($email_value));
+                    
+                    // Exakte E-Mail-Übereinstimmung
+                    if (strcasecmp($email_value, $search_value) === 0) {
+                        $very_high_confidence[] = [
+                            'file' => $file,
+                            'row' => $row_index,
+                            'column' => $email_column,
+                            'confidence' => 0.99
+                        ];
+                    }
+                    // Benutzernamenübereinstimmung
+                    else if (isset($email_value_parts[0]) && 
+                             strcasecmp($email_value_parts[0], $username) === 0) {
+                        $high_confidence[] = [
+                            'file' => $file,
+                            'row' => $row_index,
+                            'column' => $email_column,
+                            'confidence' => 0.85
+                        ];
+                    }
+                    // Ähnlicher Benutzername
+                    else if (isset($email_value_parts[0]) && 
+                             levenshtein(strtolower($email_value_parts[0]), strtolower($username)) <= 2) {
+                        $medium_confidence[] = [
+                            'file' => $file,
+                            'row' => $row_index,
+                            'column' => $email_column,
+                            'confidence' => 0.65
+                        ];
+                    }
+                }
+            }
+        }
+    }
+    
+    // STRATEGIE 2.2: Telefonnummernsuche
+    if ($is_phone && strlen($phone_digits) >= 5) {
+        foreach ($_SESSION['uploaded_files'] as $file) {
+            if (!isset($_SESSION['schema_registry'][$file])) continue;
+            
+            $schema = $_SESSION['schema_registry'][$file];
+            $possible_phone_columns = array_filter(array_keys($schema['data_types']), function($col) {
+                return $col === 'PhoneNumber' || 
+                       $col === 'Phone' ||
+                       $col === 'Mobile' ||
+                       $col === 'Telephone' ||
+                       stripos($col, 'phone') !== false ||
+                       stripos($col, 'mobile') !== false;
+            });
+            
+            foreach ($possible_phone_columns as $phone_column) {
+                if (!isset($_SESSION['file_index'][$file])) continue;
+                
+                foreach ($_SESSION['file_index'][$file] as $row_index => $row) {
+                    if (!isset($row[$phone_column]) || empty($row[$phone_column])) continue;
+                    
+                    $phone_value = $row[$phone_column];
+                    $phone_value_digits = preg_replace('/[^\d]/', '', $phone_value);
+                    
+                    // Exakte Telefonübereinstimmung
+                    if ($phone_value_digits === $phone_digits) {
+                        $very_high_confidence[] = [
+                            'file' => $file,
+                            'row' => $row_index,
+                            'column' => $phone_column,
+                            'confidence' => 0.99
+                        ];
+                    }
+                    // Letzte X Ziffern stimmen überein
+                    else if (strlen($phone_digits) >= 6 && strlen($phone_value_digits) >= 6 &&
+                             substr($phone_value_digits, -6) === substr($phone_digits, -6)) {
+                        $high_confidence[] = [
+                            'file' => $file,
+                            'row' => $row_index,
+                            'column' => $phone_column,
+                            'confidence' => 0.9
+                        ];
+                    }
+                    // Enthält Teil der Ziffern
+                    else if (strpos($phone_value_digits, substr($phone_digits, -5)) !== false ||
+                             strpos($phone_digits, substr($phone_value_digits, -5)) !== false) {
+                        $medium_confidence[] = [
+                            'file' => $file,
+                            'row' => $row_index,
+                            'column' => $phone_column,
+                            'confidence' => 0.7
+                        ];
+                    }
+                }
+            }
+        }
+    }
+    
+    // STRATEGIE 2.3: Allgemeines Matching
+    $search_value_lower = mb_strtolower(trim($search_value));
+    $processed_values = 0;
+    $value_limit = 5000; // Limit für große Datensätze
+    
+    foreach ($_SESSION['value_index'] as $value => $locations) {
+        $processed_values++;
+        
+        // Leere Werte überspringen
+        if (empty($value)) continue;
+        
+        // Limit für große Datensätze
+        if (count($_SESSION['value_index']) > 10000 && $processed_values > $value_limit) {
+            break;
+        }
+        
+        $value_lower = mb_strtolower(trim($value));
+        
+        // Verschiedene Matching-Strategien
+        $contains_search = mb_stripos($value_lower, $search_value_lower) !== false;
+        $search_contains = mb_stripos($search_value_lower, $value_lower) !== false;
+        $starts_with = mb_stripos($value_lower, $search_value_lower) === 0;
+        $ends_with = mb_strlen($value_lower) >= mb_strlen($search_value_lower) && 
+                   mb_substr($value_lower, -mb_strlen($search_value_lower)) === $search_value_lower;
+        $is_similar = false;
+        
+        // Levenshtein-Ähnlichkeit für kürzere Strings
+        if (mb_strlen($value_lower) <= 100 && mb_strlen($search_value_lower) <= 100) {
+            $lev = levenshtein($search_value_lower, $value_lower);
+            $max_len = max(mb_strlen($search_value_lower), mb_strlen($value_lower));
+            $similarity = $max_len > 0 ? 1 - ($lev / $max_len) : 0;
+            $is_similar = $similarity > 0.7;
+        }
+        
+        if ($contains_search || $search_contains || $starts_with || $ends_with || $is_similar) {
+            foreach ($locations as $location) {
+                $file = $location['file'];
+                $row = $location['row'];
+                $column = $location['column'];
+                
+                // Prüfen, ob diese Spalte wichtig ist
+                $is_important = in_array($column, $important_columns);
+                
+                // Einordnen in Konfidenz-Kategorien
+                if ($value_lower === $search_value_lower && $is_important) {
+                    $very_high_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.99
+                    ];
+                } else if ($starts_with && $is_important) {
+                    $high_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.85
+                    ];
+                } else if ($contains_search && $is_important) {
+                    $medium_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.7
+                    ];
+                } else if ($is_similar && $is_important) {
+                    $medium_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.6
+                    ];
+                } else if ($search_contains && $is_important) {
+                    $medium_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.5
+                    ];
+                } else if ($value_lower === $search_value_lower) {
+                    $high_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.8
+                    ];
+                } else if ($starts_with) {
+                    $low_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.4
+                    ];
+                } else if ($contains_search) {
+                    $low_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.3
+                    ];
+                } else if ($is_similar) {
+                    $low_confidence[] = [
+                        'file' => $file,
+                        'row' => $row,
+                        'column' => $column,
+                        'confidence' => 0.25
+                    ];
+                }
+            }
+        }
+    }
+    
+    // Ergebnisse nach Konfidenz kombinieren
+    $found_rows = array_merge($very_high_confidence, $high_confidence, $medium_confidence);
+    
+    // Übereinstimmungen mit niedrigem Vertrauen nur hinzufügen, wenn notwendig
+    if (count($found_rows) < 20) {
+        $found_rows = array_merge($found_rows, $low_confidence);
+    }
+    
+    // Gesamtzahl begrenzen
+    if (count($found_rows) > 100) {
+        // Nach Vertrauen sortieren
+        usort($found_rows, function($a, $b) {
+            return $b['confidence'] <=> $a['confidence'];
+        });
+        
+        // Top 100 nehmen
+        $found_rows = array_slice($found_rows, 0, 100);
+    }
+    
+    $stats['processing_times']['fuzzy_lookup'] = microtime(true) - $start_time;
+    
+    $very_high_count = count($very_high_confidence);
+    $high_count = count($high_confidence);
+    $medium_count = count($medium_confidence);
+    $low_count = count($low_confidence);
+    $total_found = count($found_rows);
+    
+    logSystem("Fuzzy-Suchergebnisse: $total_found Zeilen insgesamt", 'success', 
+             ['very_high' => $very_high_count, 'high' => $high_count, 
+              'medium' => $medium_count, 'low' => $low_count]);
+    
+    return $found_rows;
+}
+
+/**
+ * Konsolidierte Tabelle aus Querschnittsdaten mit intelligentem Feldmapping erstellen
+ */
+function createConsolidatedTable($cross_section_data) {
+    $start_time = microtime(true);
+    logSystem("Erstelle konsolidierte Tabelle", 'system');
+    
+    // SCHRITT 1: Alle eindeutigen Spalten mit semantischer Gruppierung sammeln
+    $all_columns = [];
+    $semantic_groups = [];
+    $column_frequencies = [];
+    
+    // Erster Durchlauf: Alle Spalten und Häufigkeiten sammeln
+    foreach ($cross_section_data['data'] as $file => $rows) {
+        foreach ($rows as $row) {
+            foreach ($row as $column => $value) {
+                if (!isset($column_frequencies[$column])) {
+                    $column_frequencies[$column] = 1;
+                } else {
+                    $column_frequencies[$column]++;
+                }
+                
+                $all_columns[$column] = 1;
+            }
+        }
+    }
+    
+    // Semantische Gruppierung ähnlicher Spalten
+    $grouped_columns = groupSimilarColumns(array_keys($all_columns));
+    
+    // Kanonisches Spaltenmapping erstellen (welche ähnlichen Spalten einer einzelnen Ausgabespalte zugeordnet werden)
+    $column_mapping = [];
+    foreach ($grouped_columns as $group) {
+        // Die häufigste Spalte als kanonischen Namen wählen
+        $canonical = $group[0];
+        $max_freq = isset($column_frequencies[$canonical]) ? $column_frequencies[$canonical] : 0;
+        
+        foreach ($group as $column) {
+            $freq = isset($column_frequencies[$column]) ? $column_frequencies[$column] : 0;
+            if ($freq > $max_freq) {
+                $max_freq = $freq;
+                $canonical = $column;
+            }
+        }
+        
+        // Alle Spalten in dieser Gruppe dem kanonischen Namen zuordnen
+        foreach ($group as $column) {
+            $column_mapping[$column] = $canonical;
+        }
+    }
+    
+    // Endgültige Ausgabespalten aus kanonischem Mapping abrufen
+    $output_columns = array_unique(array_values($column_mapping));
+    
+    // Metadatenspalten hinzufügen
+    $meta_columns = ['_Quelldatei', '_Quelltabelle', '_Zeilenindex', '_Querschnitt_Ursprungswert', '_Relevanz'];
+    $output_columns = array_merge($output_columns, $meta_columns);
+    
+    // SCHRITT 2: Konsolidierte Tabelle mit intelligentem Zusammenführen erstellen
+    $consolidated_table = [];
+    $row_count = 0;
+    $merge_stats = ['merged' => 0, 'new' => 0];
+    
+    // Entitäten nach ID für Zusammenführung verfolgen
+    $entity_registry = [];
+    
+    foreach ($cross_section_data['data'] as $file => $rows) {
+        $table_name = pathinfo($file, PATHINFO_FILENAME);
+        
+        foreach ($rows as $row_index => $row) {
+            // Entitäts-ID extrahieren, falls vorhanden (für Zusammenführung)
+            $entity_id = null;
+            $id_field = null;
+            
+            // Nach ID-Feldern in Prioritätsreihenfolge suchen
+            foreach (['Id', 'ContactId', 'LeadId', 'CustomerId', 'Email', 'PhoneNumber'] as $potential_id) {
+                if (isset($row[$potential_id]) && !empty($row[$potential_id])) {
+                    $entity_id = $row[$potential_id];
+                    $id_field = $potential_id;
+                    break;
+                }
+            }
+            
+            // Prüfen, ob diese Entität bereits in unseren Ergebnissen existiert
+            $should_merge = false;
+            $existing_row_index = null;
+            
+            if ($entity_id && $id_field) {
+                $entity_key = $id_field . ':' . $entity_id;
+                
+                if (isset($entity_registry[$entity_key])) {
+                    $should_merge = true;
+                    $existing_row_index = $entity_registry[$entity_key];
+                    $merge_stats['merged']++;
+                } else {
+                    $entity_registry[$entity_key] = $row_count;
+                    $merge_stats['new']++;
+                }
+            } else {
+                $merge_stats['new']++;
+            }
+            
+            // Entweder mit vorhandener Zeile zusammenführen oder neue Zeile erstellen
+            if ($should_merge && $existing_row_index !== null) {
+                // Intelligent mit vorhandener Zeile zusammenführen
+                foreach ($row as $column => $value) {
+                    if (empty($value)) continue;
+                    
+                    // Zu kanonischem Spaltennamen mappen
+                    $canonical_column = isset($column_mapping[$column]) ? $column_mapping[$column] : $column;
+                    
+                    // Aktualisieren, wenn leer oder neuere/bessere Daten
+                    if (!isset($consolidated_table[$existing_row_index][$canonical_column]) || 
+                        empty($consolidated_table[$existing_row_index][$canonical_column])) {
+                        $consolidated_table[$existing_row_index][$canonical_column] = $value;
+                    }
+                    // Spezialfall für Metadaten: Zusätzliche Quellinformationen anhängen
+                    else if (in_array($canonical_column, $meta_columns)) {
+                        if (is_array($consolidated_table[$existing_row_index][$canonical_column])) {
+                            $consolidated_table[$existing_row_index][$canonical_column][] = $value;
+                        } else {
+                            $consolidated_table[$existing_row_index][$canonical_column] = [
+                                $consolidated_table[$existing_row_index][$canonical_column],
+                                $value
+                            ];
+                        }
+                    }
+                }
+                
+                // _Quelldatei-Metadaten erweitern
+                if (!isset($consolidated_table[$existing_row_index]['_Quelldatei'])) {
+                    $consolidated_table[$existing_row_index]['_Quelldatei'] = $file;
+                } else if (is_array($consolidated_table[$existing_row_index]['_Quelldatei'])) {
+                    if (!in_array($file, $consolidated_table[$existing_row_index]['_Quelldatei'])) {
+                        $consolidated_table[$existing_row_index]['_Quelldatei'][] = $file;
+                    }
+                } else if ($consolidated_table[$existing_row_index]['_Quelldatei'] !== $file) {
+                    $consolidated_table[$existing_row_index]['_Quelldatei'] = [
+                        $consolidated_table[$existing_row_index]['_Quelldatei'],
+                        $file
+                    ];
+                }
+                
+                // _Quelltabelle-Metadaten erweitern
+                if (!isset($consolidated_table[$existing_row_index]['_Quelltabelle'])) {
+                    $consolidated_table[$existing_row_index]['_Quelltabelle'] = $table_name;
+                } else if (is_array($consolidated_table[$existing_row_index]['_Quelltabelle'])) {
+                    if (!in_array($table_name, $consolidated_table[$existing_row_index]['_Quelltabelle'])) {
+                        $consolidated_table[$existing_row_index]['_Quelltabelle'][] = $table_name;
+                    }
+                } else if ($consolidated_table[$existing_row_index]['_Quelltabelle'] !== $table_name) {
+                    $consolidated_table[$existing_row_index]['_Quelltabelle'] = [
+                        $consolidated_table[$existing_row_index]['_Quelltabelle'],
+                        $table_name
+                    ];
+                }
+            } else {
+                // Neue Zeile mit allen Spalten erstellen
+                $new_row = array_fill_keys($output_columns, '');
+                
+                // Zeilendaten mit Spaltenmapping ausfüllen
+                foreach ($row as $column => $value) {
+                    $canonical_column = isset($column_mapping[$column]) ? $column_mapping[$column] : $column;
+                    $new_row[$canonical_column] = $value;
+                }
+                
+                // Metadaten hinzufügen
+                $new_row['_Quelldatei'] = $file;
+                $new_row['_Quelltabelle'] = $table_name;
+                $new_row['_Zeilenindex'] = $row_index;
+                $new_row['_Querschnitt_Ursprungswert'] = $cross_section_data['original_value'];
+                
+                // Relevanzwert berechnen
+                $new_row['_Relevanz'] = calculateRowRelevance($row, $cross_section_data['original_value']);
+                
+                $consolidated_table[] = $new_row;
+                $row_count++;
+            }
+        }
+    }
+    
+    // Endgültige Tabelle nach Relevanz sortieren (relevanteste zuerst)
+    usort($consolidated_table, function($a, $b) {
+        $rel_a = isset($a['_Relevanz']) ? $a['_Relevanz'] : 0;
+        $rel_b = isset($b['_Relevanz']) ? $b['_Relevanz'] : 0;
+        return $rel_b <=> $rel_a;
+    });
+    
+    $end_time = microtime(true);
+    logSystem("Tabelle konsolidiert: $row_count Zeilen in " . round(($end_time - $start_time) * 1000) . " ms", 
+             'performance', ['merged' => $merge_stats['merged'], 'new' => $merge_stats['new']]);
+    
+    return $consolidated_table;
+}
+
+/**
+ * Ähnliche Spalten basierend auf semantischer Ähnlichkeit gruppieren
+ */
+function groupSimilarColumns($columns) {
+    $groups = [];
+    $assigned = [];
+    
+    // Spaltennamen normalisieren
+    $normalized = [];
+    foreach ($columns as $column) {
+        $normalized[$column] = normalizeColumnName($column);
+    }
+    
+    // Initiale Gruppen erstellen
+    foreach ($columns as $column) {
+        if (isset($assigned[$column])) continue;
+        
+        $group = [$column];
+        $assigned[$column] = true;
+        $norm_col = $normalized[$column];
+        
+        // Ähnliche Spalten finden
+        foreach ($columns as $other) {
+            if ($other === $column || isset($assigned[$other])) continue;
+            
+            $norm_other = $normalized[$other];
+            
+            // Auf Ähnlichkeit prüfen
+            if (areColumnsSimilar($norm_col, $norm_other)) {
+                $group[] = $other;
+                $assigned[$other] = true;
+            }
+        }
+        
+        $groups[] = $group;
+    }
+    
+    return $groups;
+}
+
+/**
+ * Spaltennamen für Vergleich normalisieren
+ */
+function normalizeColumnName($column) {
+    // Häufige Präfixe/Suffixe entfernen
+    $normalized = preg_replace('/^(tbl|table|entity|obj|object)_/i', '', $column);
+    $normalized = preg_replace('/_?(id|code|key|no|number|name)$/i', '', $normalized);
+    
+    // camelCase und PascalCase in snake_case konvertieren
+    $normalized = preg_replace('/([a-z])([A-Z])/', '$1_$2', $normalized);
+    
+    // In Kleinbuchstaben konvertieren und Nicht-Alphanumerische entfernen
+    $normalized = strtolower($normalized);
+    $normalized = preg_replace('/[^a-z0-9_]/', '', $normalized);
+    
+    return $normalized;
+}
+
+/**
+ * Prüfen, ob zwei normalisierte Spaltennamen semantisch ähnlich sind
+ */
+function areColumnsSimilar($norm1, $norm2) {
+    // Exakte Übereinstimmung
+    if ($norm1 === $norm2) {
+        return true;
+    }
+    
+    // Einer enthält den anderen
+    if (strpos($norm1, $norm2) !== false || strpos($norm2, $norm1) !== false) {
+        return true;
+    }
+    
+   // Levenshtein-Abstand für ungefähres Matching
+    if (strlen($norm1) <= 20 && strlen($norm2) <= 20) {
+        $lev = levenshtein($norm1, $norm2);
+        $max_len = max(strlen($norm1), strlen($norm2));
+        
+        // Wenn normalisierte Namen sehr ähnlich sind
+        if ($max_len > 0 && $lev / $max_len < 0.3) {
+            return true;
+        }
+    }
+    
+    return false;
+}
+
+/**
+ * Benutzerdefinierte Liste erstellen
+ */
+function createCustomList($name, $description, $data) {
+    $start_time = microtime(true);
+    logSystem("Erstelle benutzerdefinierte Liste: $name", 'system');
+    
+    $custom_list = [
+        'name' => $name,
+        'description' => $description,
+        'data' => $data,
+        'row_count' => count($data),
+        'column_count' => empty($data) ? 0 : count(reset($data)),
+        'created_at' => date('Y-m-d H:i:s')
+    ];
+    
+    $_SESSION['custom_lists'][$name] = $custom_list;
+    
+    $end_time = microtime(true);
+    logSystem("Liste erstellt: $name mit " . count($data) . " Zeilen in " . 
+             round(($end_time - $start_time) * 1000) . " ms", 'success');
+    
+    return true;
+}
+
+/**
+ * Liste als CSV exportieren
+ */
+function exportCustomList($list_name) {
+    $start_time = microtime(true);
+    logSystem("Starte Export der Liste: $list_name", 'system');
+    
+    if (!isset($_SESSION['custom_lists'][$list_name])) {
+        logSystem("Export fehlgeschlagen - Liste nicht gefunden: $list_name", 'error');
+        return false;
+    }
+    
+    $list = $_SESSION['custom_lists'][$list_name];
+    $data = $list['data'];
+    
+    if (empty($data)) {
+        logSystem("Export fehlgeschlagen - Liste ist leer: $list_name", 'error');
+        return false;
+    }
+    
+    $filename = 'export_' . sanitizeFilename($list_name) . '_' . date('Ymd_His') . '.csv';
+    
+    // Header für Download setzen
+    header('Content-Type: text/csv; charset=UTF-8');
+    header('Content-Disposition: attachment; filename="' . $filename . '"');
+    header('Pragma: no-cache');
+    header('Expires: 0');
+    
+    // BOM für UTF-8 Excel-Kompatibilität hinzufügen
+    echo chr(0xEF).chr(0xBB).chr(0xBF);
+    
+    // Ausgabehandler abrufen
+    $output = fopen('php://output', 'w');
+    
+    // Header-Zeile schreiben
+    $header = array_keys(reset($data));
+    fputcsv($output, $header);
+    
+    // Datenzeilen mit Streaming schreiben
+    $row_count = 0;
+    foreach ($data as $row) {
+        // Sicherstellen, dass alle Spalten vorhanden sind
+        $output_row = [];
+        foreach ($header as $column) {
+            // Arrays als JSON-Strings konvertieren
+            if (isset($row[$column]) && is_array($row[$column])) {
+                $output_row[] = json_encode($row[$column], JSON_UNESCAPED_UNICODE);
+            } else {
+                $output_row[] = isset($row[$column]) ? $row[$column] : '';
+            }
+        }
+        
+        fputcsv($output, $output_row);
+        $row_count++;
+        
+        // Ausgabe periodisch leeren
+        if ($row_count % 1000 == 0) {
+            flush();
+        }
+    }
+    
+    fclose($output);
+    
+    $end_time = microtime(true);
+    logSystem("Export abgeschlossen: $filename mit $row_count Zeilen in " . 
+             round(($end_time - $start_time) * 1000) . " ms", 'success');
+    
+    return true;
+}
+
+/**
+ * Alle Daten löschen und neu starten
+ */
+function clearAllData() {
+    logSystem("Lösche alle Daten", 'system');
+    
+    try {
+        // Hochgeladene Dateien löschen
+        $files = glob(UPLOAD_DIR . '*');
+        foreach ($files as $file) {
+            if (is_file($file)) {
+                unlink($file);
+            }
+        }
+        
+        // Cache-Dateien löschen
+        $cache_files = glob(CACHE_DIR . '*');
+        foreach ($cache_files as $file) {
+            if (is_file($file)) {
+                unlink($file);
+            }
+        }
+        
+        // Index-Dateien löschen
+        $index_files = glob(INDEX_DIR . '*');
+        foreach ($index_files as $file) {
+            if (is_file($file)) {
+                unlink($file);
+            }
+        }
+        
+        // Session zurücksetzen
+        $_SESSION['uploaded_files'] = [];
+        $_SESSION['schema_registry'] = [];
+        $_SESSION['custom_lists'] = [];
+        $_SESSION['value_index'] = [];
+        $_SESSION['file_index'] = [];
+        $_SESSION['entity_graph'] = [];
+        $_SESSION['field_semantics'] = [];
+        $_SESSION['id_registry'] = [];
+        $_SESSION['field_statistics'] = [];
+        $_SESSION['stats'] = [];
+        
+        logSystem("Alle Daten erfolgreich gelöscht", 'success');
+        return true;
+    } catch (Exception $e) {
+        logSystem("Fehler beim Löschen der Daten: " . $e->getMessage(), 'error');
+        return false;
+    }
+}
+
+// -------------------- AJAX-HANDLER ---------------------
+
+/**
+ * AJAX-Handler für Suche
+ */
+function handleAjaxSearch($search_value) {
+    $start_time = microtime(true);
+    
+    try {
+        // Eingabevalidierung
+        if (empty($search_value)) {
+            throw new Exception("Kein Suchwert angegeben");
+        }
+        
+        logSystem("Verarbeite Suchanfrage für: $search_value", 'system');
+        
+        // Quantum-Querschnitt erstellen
+        $cross_section = createQuantumCrossSection($search_value);
+        
+        if ($cross_section['success']) {
+            // Konsolidierte Tabelle erstellen
+            $list_data = createConsolidatedTable($cross_section);
+            
+            // Listennamen generieren
+            $list_name = 'Suche_' . sanitizeFilename($search_value) . '_' . date('Ymd_His');
+            $list_description = 'Querschnitt für Suche: "' . $search_value . '"';
+            
+            // Als benutzerdefinierte Liste speichern
+            createCustomList($list_name, $list_description, $list_data);
+            
+            $end_time = microtime(true);
+            $total_duration = round(($end_time - $start_time) * 1000);
+            
+            return [
+                'success' => true,
+                'message' => $cross_section['message'],
+                'list_name' => $list_name,
+                'rows' => count($list_data),
+                'stats' => [
+                    'duration' => $total_duration / 1000, // In Sekunden umrechnen
+                    'iterations' => isset($cross_section['stats']['iterations']) ? 
+                                   $cross_section['stats']['iterations'] : 0,
+                    'values_processed' => isset($cross_section['stats']['values_processed']) ? 
+                                        $cross_section['stats']['values_processed'] : 0,
+                    'tables_used' => isset($cross_section['stats']) && isset($cross_section['table_stats']) ? 
+                                    count($cross_section['table_stats']) : 0
+                ]
+            ];
+        } else {
+            return [
+                'success' => false,
+                'message' => $cross_section['message']
+            ];
+        }
+    } catch (Exception $e) {
+        logSystem("Fehler bei der Suche: " . $e->getMessage(), 'error');
+        
+        return [
+            'success' => false,
+            'message' => 'Fehler: ' . $e->getMessage()
+        ];
+    }
+}
+
+/**
+ * Listendaten für AJAX abrufen
+ */
+function getListData($list_name) {
+    if (!isset($_SESSION['custom_lists'][$list_name])) {
+        return [
+            'success' => false,
+            'message' => 'Liste nicht gefunden'
+        ];
+    }
+    
+    $list = $_SESSION['custom_lists'][$list_name];
+    $column_count = 0;
+    
+    if (isset($list['column_count'])) {
+        $column_count = $list['column_count'];
+    } elseif (!empty($list['data'])) {
+        $column_count = count(reset($list['data']));
+    }
+    
+    return [
+        'success' => true,
+        'data' => $list['data'],
+        'description' => $list['description'],
+        'created_at' => $list['created_at'],
+        'column_count' => $column_count
+    ];
+}
+
+/**
+ * Systemstatistiken für Dashboard abrufen
+ */
+function getSystemStats() {
+    $stats = [
+        'files' => count($_SESSION['uploaded_files']),
+        'rows_total' => 0,
+        'values_indexed' => 0,
+        'unique_values' => isset($_SESSION['value_index']) ? count($_SESSION['value_index']) : 0,
+        'lists' => count($_SESSION['custom_lists']),
+        'relationships' => isset($_SESSION['entity_graph']['edges']) ? count($_SESSION['entity_graph']['edges']) : 0,
+        'memory_usage' => memory_get_usage(true),
+        'peak_memory' => memory_get_peak_usage(true)
+    ];
+    
+    // Gesamtzeilen berechnen
+    foreach ($_SESSION['file_index'] as $file => $rows) {
+        $stats['rows_total'] += count($rows);
+    }
+    
+    // Indexierte Werte berechnen
+    if (isset($_SESSION['stats']['values_indexed'])) {
+        $stats['values_indexed'] = $_SESSION['stats']['values_indexed'];
+    } else {
+        foreach ($_SESSION['value_index'] as $value => $locations) {
+            $stats['values_indexed'] += count($locations);
+        }
+    }
+    
+    return $stats;
+}
+
+// -------------------- AJAX-REQUEST-VERARBEITUNG ---------------------
+
+// AJAX-Anfragen verarbeiten
+if (isset($_POST['action'])) {
+    // Für AJAX-Anfragen Fehleranzeige deaktivieren, wenn nicht im Debug-Modus
+    if (!$debug_mode) {
+        ini_set('display_errors', 0);
+        error_reporting(0);
+    }
+    
+    // Ausgabepuffer leeren
+    ob_clean();
+    header('Content-Type: application/json; charset=UTF-8');
+    
+    try {
+        switch ($_POST['action']) {
+            case 'upload':
+                $result = uploadCSV();
+                echo json_encode($result, JSON_UNESCAPED_UNICODE);
+                session_write_close();
+                exit;
+                break;
+                
+            case 'search':
+                $search_value = isset($_POST['search_value']) ? $_POST['search_value'] : '';
+                $result = handleAjaxSearch($search_value);
+                echo json_encode($result, JSON_UNESCAPED_UNICODE);
+                session_write_close();
+                exit;
+                break;
+                
+            case 'get_list_data':
+                $list_name = isset($_POST['list_name']) ? $_POST['list_name'] : '';
+                $result = getListData($list_name);
+                echo json_encode($result, JSON_UNESCAPED_UNICODE);
+                session_write_close();
+                exit;
+                break;
+                
+            case 'get_system_stats':
+                $result = getSystemStats();
+                echo json_encode($result, JSON_UNESCAPED_UNICODE);
+                session_write_close();
+                exit;
+                break;
+                
+            case 'get_entity_graph':
+                $result = [
+                    'success' => true,
+                    'graph' => isset($_SESSION['entity_graph']) ? $_SESSION['entity_graph'] : []
+                ];
+                echo json_encode($result, JSON_UNESCAPED_UNICODE);
+                session_write_close();
+                exit;
+                break;
+                
+            default:
+                echo json_encode(['success' => false, 'message' => 'Unbekannte Aktion'], JSON_UNESCAPED_UNICODE);
+                exit;
+        }
+    } catch (Exception $e) {
+        echo json_encode([
+            'success' => false, 
+            'message' => 'Serverfehler: ' . $e->getMessage()
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+}
+
+// Export-Verarbeitung
+if (isset($_GET['action']) && $_GET['action'] === 'export' && isset($_GET['list'])) {
+    $list_name = $_GET['list'];
+    exportCustomList($list_name);
+    exit;
+}
+
+// Listenentfernung
+if (isset($_GET['action']) && $_GET['action'] === 'delete_list' && isset($_GET['list'])) {
+    $list_name = $_GET['list'];
+    if (isset($_SESSION['custom_lists'][$list_name])) {
+        unset($_SESSION['custom_lists'][$list_name]);
+        $message = 'Liste "' . $list_name . '" wurde gelöscht.';
+        $message_type = 'success';
+    }
+}
+
+// Alle Daten löschen
+if (isset($_GET['action']) && $_GET['action'] === 'clear_all') {
+    clearAllData();
+    $message = 'Alle CSV-Dateien und Listen wurden gelöscht.';
+    $message_type = 'success';
+}
+
+// Debug-Log anzeigen
+if (isset($_GET['action']) && $_GET['action'] === 'show_log') {
+    header('Content-Type: text/plain; charset=UTF-8');
+    echo "QUANTUM CSV Debug-Log:\n\n";
+    if (isset($_SESSION['debug_log'])) {
+        foreach ($_SESSION['debug_log'] as $log_entry) {
+            echo $log_entry . "\n";
+        }
+    } else {
+        echo "Keine Log-Einträge vorhanden.";
+    }
+    exit;
+}
+
+// Nachrichtenvariablen initialisieren
+$message = '';
+$message_type = 'success';
+
+// Datei-Upload-Formular-Übermittlung behandeln
+if (isset($_POST['action']) && $_POST['action'] === 'upload' && !isset($_POST['ajax'])) {
+    $result = uploadCSV();
+    $message = $result['message'];
+    $message_type = $result['success'] ? 'success' : 'error';
+}
+?>
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QUANTUM CSV Cross-Section Generator</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        primary: {
+                            50: '#f0f9ff',
+                            100: '#e0f2fe',
+                            200: '#bae6fd',
+                            300: '#7dd3fc',
+                            400: '#38bdf8',
+                            500: '#0ea5e9',
+                            600: '#0284c7',
+                            700: '#0369a1',
+                            800: '#075985',
+                            900: '#0c4a6e',
+                            950: '#082f49',
+                        },
+                        quantum: '#8d00ff',
+                    },
+                    fontFamily: {
+                        sans: ['-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'Helvetica Neue', 'Arial', 'sans-serif'],
+                    },
+                    boxShadow: {
+                        glass: '0 8px 32px 0 rgba(31, 38, 135, 0.37)',
+                    },
+                    backdropBlur: {
+                        glass: '8px',
+                    },
+                },
+            },
+        };
+    </script>
+    <style>
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+        
+        @keyframes bounce {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-10px); }
+        }
+        
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+        
+        .animate-pulse {
+            animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+        }
+        
+        .animate-bounce {
+            animation: bounce 1s infinite;
+        }
+        .animate-spin {
+            animation: spin 1s linear infinite;
+        }
+        
+        /* Apple-inspired glassmorphism */
+        .glassmorphism {
+            background: rgba(255, 255, 255, 0.8);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.18);
+        }
+        
+        /* Apple-style scrollbar */
+        ::-webkit-scrollbar {
+            width: 9px;
+            height: 9px;
+        }
+        ::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: rgba(0, 0, 0, 0.2);
+            border-radius: 10px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: rgba(0, 0, 0, 0.3);
+        }
+    </style>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100">
+    <div class="container mx-auto p-4 max-w-7xl">
+        <!-- Header -->
+        <div class="flex justify-between items-center p-6 mb-8 glassmorphism rounded-2xl shadow-lg">
+            <div class="flex items-center">
+                <h1 class="text-3xl font-bold text-gray-800">
+                    QUANTUM CSV <span class="text-sm font-medium">Cross-Section Generator</span>
+                </h1>
+                <span class="ml-3 inline-flex items-center px-3 py-1 rounded-full text-sm font-medium bg-purple-100 text-quantum">
+                    <svg class="w-4 h-4 mr-1" fill="currentColor" viewBox="0 0 20 20">
+                        <path fill-rule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clip-rule="evenodd" />
+                    </svg>
+                    QUANTUM 2025
+                </span>
+            </div>
+            <button onclick="showSystemInfo()" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-primary-600 hover:bg-primary-700 focus:outline-none">
+                <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+                System Info
+            </button>
+        </div>
+        <?php if (!empty($message)): ?>
+            <div class="mb-6 p-4 <?php echo $message_type === 'success' ? 'bg-green-50 text-green-800 border-green-200' : 'bg-red-50 text-red-800 border-red-200'; ?> rounded-lg border shadow-sm">
+                <?php echo $message; ?>
+            </div>
+        <?php endif; ?>
+        <!-- Tabs -->
+        <div class="mb-6 border-b border-gray-200">
+            <ul class="flex -mb-px">
+                <li class="mr-1">
+                    <button onclick="openTab('upload-tab')" class="tab-btn active inline-block px-5 py-3 font-medium text-sm rounded-t-lg focus:outline-none" data-tab="upload-tab">
+                        <svg class="w-5 h-5 mr-2 inline-block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                        </svg>
+                        1. CSV-Upload
+                    </button>
+                </li>
+                <li class="mr-1">
+                    <button onclick="openTab('search-tab')" class="tab-btn inline-block px-5 py-3 font-medium text-sm rounded-t-lg text-gray-500 hover:text-gray-700 focus:outline-none" data-tab="search-tab">
+                        <svg class="w-5 h-5 mr-2 inline-block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                        </svg>
+                        2. Querschnitt-Suche
+                    </button>
+                </li>
+                <li class="mr-1">
+                    <button onclick="openTab('lists-tab')" class="tab-btn inline-block px-5 py-3 font-medium text-sm rounded-t-lg text-gray-500 hover:text-gray-700 focus:outline-none" data-tab="lists-tab">
+                        <svg class="w-5 h-5 mr-2 inline-block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                        </svg>
+                        3. Gespeicherte Listen
+                    </button>
+                </li>
+                <li class="mr-1">
+                    <button onclick="openTab('analytics-tab')" class="tab-btn inline-block px-5 py-3 font-medium text-sm rounded-t-lg text-gray-500 hover:text-gray-700 focus:outline-none" data-tab="analytics-tab">
+                        <svg class="w-5 h-5 mr-2 inline-block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                        </svg>
+                        4. Analytik
+                    </button>
+                </li>
+            </ul>
+        </div>
+        <!-- Tab Content -->
+        <div id="upload-tab" class="tab-content">
+            <div class="mb-8 glassmorphism rounded-xl shadow-lg p-6">
+                <div class="flex items-center mb-4">
+                    <h2 class="text-xl font-semibold text-gray-800">CSV-Dateien hochladen</h2>
+                    <span class="ml-3 inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-purple-100 text-quantum">
+                        <svg class="w-3 h-3 mr-1" fill="currentColor" viewBox="0 0 20 20">
+                            <path fill-rule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clip-rule="evenodd" />
+                        </svg>
+                        QUANTUM Indexierung
+                    </span>
+                </div>
+                
+                <div class="bg-blue-50 border-l-4 border-blue-400 p-4 mb-6 rounded-r-lg">
+                    <div class="flex">
+                        <div class="flex-shrink-0">
+                            <svg class="h-5 w-5 text-blue-400" viewBox="0 0 20 20" fill="currentColor">
+                                <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clip-rule="evenodd" />
+                            </svg>
+                        </div>
+                        <div class="ml-3">
+                            <p class="text-sm text-blue-700">
+                                Laden Sie alle Ihre CSV-Dateien hoch. Das QUANTUM-System erkennt automatisch Beziehungen zwischen Ihren Daten.
+                                Unterstützt werden CSV, TXT und DAT Dateien mit verschiedenen Trennzeichen (Komma, Semikolon, Tabulator).
+                            </p>
+                        </div>
+                    </div>
+                </div>
+                
+                <form action="" method="post" enctype="multipart/form-data" id="upload-form" class="mt-4">
+                    <input type="hidden" name="action" value="upload">
+                    <input type="hidden" name="ajax" value="1">
+                    
+                    <div class="mb-4">
+                        <label for="csv_files" class="block text-sm font-medium text-gray-700 mb-2">CSV-Dateien auswählen:</label>
+                        <div class="mt-1 flex justify-center px-6 pt-5 pb-6 border-2 border-gray-300 border-dashed rounded-md hover:border-primary-500 transition-colors">
+                            <div class="space-y-1 text-center">
+                                <svg class="mx-auto h-12 w-12 text-gray-400" stroke="currentColor" fill="none" viewBox="0 0 48 48">
+                                    <path d="M28 8H12a4 4 0 00-4 4v20m32-12v8m0 0v8a4 4 0 01-4 4H12a4 4 0 01-4-4v-4m32-4l-3.172-3.172a4 4 0 00-5.656 0L28 28M8 32l9.172-9.172a4 4 0 015.656 0L28 28m0 0l4 4m4-24h8m-4-4v8m-12 4h.02" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                                </svg>
+                                <div class="flex justify-center text-sm text-gray-600">
+                                    <label for="csv_files" class="relative cursor-pointer bg-white rounded-md font-medium text-primary-600 hover:text-primary-500 focus-within:outline-none">
+                                        <span>CSV-Dateien hochladen</span>
+                                        <input id="csv_files" name="csv_files[]" type="file" class="sr-only" accept=".csv,.txt,.dat" multiple required>
+                                    </label>
+                                </div>
+                                <p class="text-xs text-gray-500">Mehrere Dateien auswählen möglich (CSV, TXT, DAT)</p>
+                            </div>
+                        </div>
+                        <div id="selected-files" class="mt-2 text-sm text-gray-500"></div>
+                    </div>
+                    
+                    <div>
+                        <button id="upload-button" type="submit" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-primary-600 hover:bg-primary-700 focus:outline-none">
+                            <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                            </svg>
+                            Hochladen und Indexieren
+                        </button>
+                    </div>
+                </form>
+                
+                <div id="upload-progress" class="mt-6 hidden">
+                    <div class="mb-2">
+                        <div class="h-2 bg-gray-200 rounded-full">
+                            <div id="upload-progress-bar" class="h-2 bg-gradient-to-r from-blue-500 to-purple-600 rounded-full" style="width: 0%"></div>
+                        </div>
+                    </div>
+                    <div class="flex justify-between text-xs text-gray-500 mb-4">
+                        <span>Verarbeite Dateien...</span>
+                        <span id="upload-progress-percentage">0%</span>
+                    </div>
+                    <div class="flex justify-center">
+                        <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-purple-100 text-quantum animate-pulse">
+                            <svg class="inline-block w-4 h-4 mr-1 animate-spin" fill="none" viewBox="0 0 24 24">
+                                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                            </svg>
+                            QUANTUM Verarbeitung läuft...
+                        </span>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="glassmorphism rounded-xl shadow-lg p-6">
+                <h2 class="text-xl font-semibold text-gray-800 mb-4">Hochgeladene Dateien</h2>
+                
+                <div id="files-stats-container" class="mb-6">
+                    <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                            <div class="flex items-center justify-between">
+                                <span class="text-sm font-medium text-gray-500">Dateien</span>
+                                <svg class="w-5 h-5 text-blue-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                                </svg>
+                            </div>
+                            <div class="mt-2">
+                                <p id="stat-files" class="text-3xl font-bold text-gray-800">0</p>
+                            </div>
+                        </div>
+                        
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                            <div class="flex items-center justify-between">
+                                <span class="text-sm font-medium text-gray-500">Zeilen gesamt</span>
+                                <svg class="w-5 h-5 text-green-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 10h16M4 14h16M4 18h16" />
+                                </svg>
+                            </div>
+                            <div class="mt-2">
+                                <p id="stat-rows" class="text-3xl font-bold text-gray-800">0</p>
+                            </div>
+                        </div>
+                        
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                            <div class="flex items-center justify-between">
+                                <span class="text-sm font-medium text-gray-500">Werte indexiert</span>
+                                <svg class="w-5 h-5 text-yellow-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01" />
+                                </svg>
+                            </div>
+                            <div class="mt-2">
+                                <p id="stat-values" class="text-3xl font-bold text-gray-800">0</p>
+                            </div>
+                        </div>
+                        
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                            <div class="flex items-center justify-between">
+                                <span class="text-sm font-medium text-gray-500">Beziehungen</span>
+                                <svg class="w-5 h-5 text-purple-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 20l4-16m2 16l4-16M6 9h14M4 15h14" />
+                                </svg>
+                            </div>
+                            <div class="mt-2">
+                                <p id="stat-relationships" class="text-3xl font-bold text-gray-800">0</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                <div id="uploaded-files-container" class="hidden">
+                    <div class="shadow overflow-hidden border-b border-gray-200 sm:rounded-lg">
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Dateiname</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Spalten</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Zeilen</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Indexierte Werte</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Qualitätswert</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Verarbeitungszeit</th>
+                                </tr>
+                            </thead>
+                            <tbody id="uploaded-files-body" class="bg-white divide-y divide-gray-200">
+                                <!-- Wird dynamisch gefüllt -->
+                            </tbody>
+                        </table>
+                    </div>
+                    
+                    <div class="mt-6">
+                        <a href="?action=clear_all" onclick="return confirm('Wirklich alle Dateien und Listen löschen?');">
+                            <button class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-red-600 hover:bg-red-700 focus:outline-none">
+                                <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                </svg>
+                                Alle Dateien löschen
+                            </button>
+                        </a>
+                    </div>
+                </div>
+                
+                <div id="no-files-message" class="py-8 text-center text-gray-500">
+                    <svg class="h-12 w-12 mx-auto text-gray-400 mb-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 13h6m-3-3v6m5 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                    </svg>
+                    <p>Keine Dateien hochgeladen.</p>
+                    <p class="mt-1 text-sm">Laden Sie CSV-Dateien hoch, um zu beginnen.</p>
+                </div>
+            </div>
+        </div>
+        <div id="search-tab" class="tab-content hidden">
+            <div class="glassmorphism rounded-xl shadow-lg p-6 mb-6">
+                <div class="flex items-center mb-4">
+                    <h2 class="text-xl font-semibold text-gray-800">Querschnitt-Suche</h2>
+                    <span class="ml-3 inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-purple-100 text-quantum">
+                        <svg class="w-3 h-3 mr-1" fill="currentColor" viewBox="0 0 20 20">
+                            <path fill-rule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clip-rule="evenodd" />
+                        </svg>
+                        QUANTUM Algorithmus
+                    </span>
+                </div>
+                
+                <div class="bg-blue-50 border-l-4 border-blue-400 p-4 mb-6 rounded-r-lg">
+                    <div class="flex">
+                        <div class="flex-shrink-0">
+                            <svg class="h-5 w-5 text-blue-400" viewBox="0 0 20 20" fill="currentColor">
+                                <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clip-rule="evenodd" />
+                            </svg>
+                        </div>
+                        <div class="ml-3">
+                            <p class="text-sm text-blue-700">
+                                Geben Sie einen beliebigen Suchbegriff ein (z.B. E-Mail, Name, ID, Telefon), um einen intelligenten Querschnitt über alle Tabellen zu erstellen. Die QUANTUM-Algorithmik erkennt auch komplexe Beziehungen und liefert ein vollständiges Datenbild.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+                
+                <?php if (empty($_SESSION['uploaded_files'])): ?>
+                    <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 rounded-r-lg">
+                        <div class="flex">
+                            <div class="flex-shrink-0">
+                                <svg class="h-5 w-5 text-yellow-400" viewBox="0 0 20 20" fill="currentColor">
+                                    <path fill-rule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clip-rule="evenodd" />
+                                </svg>
+                            </div>
+                            <div class="ml-3">
+                                <p class="text-sm text-yellow-700">
+                                    Bitte erst CSV-Dateien hochladen, bevor Sie eine Suche durchführen.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                <?php else: ?>
+                    <div class="flex mt-4">
+                        <div class="relative flex-grow">
+                            <input type="text" id="search-input" placeholder="E-Mail, Name, ID, Telefonnummer, etc." class="block w-full pl-4 pr-12 py-3 border border-gray-300 rounded-l-md shadow-sm focus:ring-primary-500 focus:border-primary-500">
+                            <div class="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none">
+                                <svg class="h-5 w-5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                                </svg>
+                            </div>
+                        </div>
+                        <button id="search-button" onclick="startSearch()" class="flex items-center px-6 py-3 border border-transparent text-sm font-medium rounded-r-md shadow-sm text-white bg-primary-600 hover:bg-primary-700 focus:outline-none">
+                            <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                            </svg>
+                            Querschnitt erstellen
+                        </button>
+                    </div>
+                    
+                    <div id="search-progress" class="mt-6 hidden">
+                        <div class="mb-2">
+                            <div class="h-2 bg-gray-200 rounded-full">
+                                <div id="search-progress-bar" class="h-2 bg-gradient-to-r from-blue-500 to-purple-600 rounded-full" style="width: 0%"></div>
+                            </div>
+                        </div>
+                        <div class="flex justify-between text-xs text-gray-500 mb-4">
+                            <span>Analysiere Beziehungen...</span>
+                            <span id="search-progress-percentage">0%</span>
+                        </div>
+                        <div class="flex justify-center mb-4">
+                            <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-purple-100 text-quantum animate-pulse">
+                                <svg class="inline-block w-4 h-4 mr-1 animate-spin" fill="none" viewBox="0 0 24 24">
+                                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                </svg>
+                                QUANTUM Suche läuft...
+                            </span>
+                        </div>
+                        <div class="flex justify-center">
+                            <button onclick="cancelSearch()" class="inline-flex items-center px-3 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-red-600 hover:bg-red-700 focus:outline-none">
+                                <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                                </svg>
+                                Abbrechen
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div id="search-results" class="mt-8 hidden">
+                        <div id="result-message"></div>
+                        
+                        <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
+                            <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                                <div class="flex items-center justify-between">
+                                    <span class="text-sm font-medium text-gray-500">Gefundene Zeilen</span>
+                                    <svg class="w-5 h-5 text-blue-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                                    </svg>
+                                </div>
+                                <div class="mt-2">
+                                    <p id="result-rows" class="text-3xl font-bold text-gray-800">0</p>
+                                </div>
+                            </div>
+                            
+                            <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                                <div class="flex items-center justify-between">
+                                    <span class="text-sm font-medium text-gray-500">Verarbeitungszeit</span>
+                                    <svg class="w-5 h-5 text-green-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                    </svg>
+                                </div>
+                                <div class="mt-2">
+                                    <p id="result-time" class="text-3xl font-bold text-gray-800">0 ms</p>
+                                </div>
+                            </div>
+                            
+                            <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                                <div class="flex items-center justify-between">
+                                    <span class="text-sm font-medium text-gray-500">Iterationen</span>
+                                    <svg class="w-5 h-5 text-yellow-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                                    </svg>
+                                </div>
+                                <div class="mt-2">
+                                    <p id="result-iterations" class="text-3xl font-bold text-gray-800">0</p>
+                                </div>
+                            </div>
+                            
+                            <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                                <div class="flex items-center justify-between">
+                                    <span class="text-sm font-medium text-gray-500">Tabellen verwendet</span>
+                                    <svg class="w-5 h-5 text-purple-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4" />
+                                    </svg>
+                                </div>
+                                <div class="mt-2">
+                                    <p id="result-tables" class="text-3xl font-bold text-gray-800">0</p>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <div class="flex flex-wrap gap-3 mb-6">
+                            <a href="#" id="export-link" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-green-600 hover:bg-green-700 focus:outline-none">
+                                <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                                </svg>
+                                Als CSV exportieren
+                            </a>
+                            <button id="view-data-button" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-primary-600 hover:bg-primary-700 focus:outline-none" onclick="loadTableData()">
+                                <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                                </svg>
+                                Daten anzeigen
+                            </button>
+                        </div>
+                        
+                        <div id="data-container" class="hidden">
+                            <div class="shadow overflow-hidden border-b border-gray-200 sm:rounded-lg">
+                                <div class="overflow-x-auto max-h-96">
+                                    <table class="min-w-full divide-y divide-gray-200">
+                                        <thead class="bg-gray-50">
+                                            <tr id="result-header">
+                                                <!-- Wird dynamisch gefüllt -->
+                                            </tr>
+                                        </thead>
+                                        <tbody id="result-body" class="bg-white divide-y divide-gray-200">
+                                            <!-- Wird dynamisch gefüllt -->
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                <?php endif; ?>
+            </div>
+        </div>
+        <div id="lists-tab" class="tab-content hidden">
+            <div class="glassmorphism rounded-xl shadow-lg p-6">
+                <h2 class="text-xl font-semibold text-gray-800 mb-4">Gespeicherte Querschnitt-Listen</h2>
+                
+                <div class="bg-blue-50 border-l-4 border-blue-400 p-4 mb-6 rounded-r-lg">
+                    <div class="flex">
+                        <div class="flex-shrink-0">
+                            <svg class="h-5 w-5 text-blue-400" viewBox="0 0 20 20" fill="currentColor">
+                                <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clip-rule="evenodd" />
+                            </svg>
+                        </div>
+                        <div class="ml-3">
+                            <p class="text-sm text-blue-700">
+                                Hier finden Sie alle erstellten Querschnitte. Sie können diese anzeigen, als CSV exportieren oder löschen.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+                
+                <?php if (empty($_SESSION['custom_lists'])): ?>
+                    <div class="py-8 text-center text-gray-500">
+                        <svg class="h-12 w-12 mx-auto text-gray-400 mb-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                        </svg>
+                        <p>Keine Listen erstellt.</p>
+                        <p class="mt-1 text-sm">Erstellen Sie zuerst einen Querschnitt.</p>
+                    </div>
+                <?php else: ?>
+                    <div class="shadow overflow-hidden border-b border-gray-200 sm:rounded-lg">
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Name</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Beschreibung</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Zeilen</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Erstellt am</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Aktionen</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                <?php foreach ($_SESSION['custom_lists'] as $name => $list): ?>
+                                    <tr>
+                                        <td class="px-6 py-4 whitespace-nowrap">
+                                            <div class="text-sm font-medium text-gray-900"><?php echo htmlspecialchars($name); ?></div>
+                                        </td>
+                                        <td class="px-6 py-4">
+                                            <div class="text-sm text-gray-500 truncate max-w-xs"><?php echo htmlspecialchars($list['description']); ?></div>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap">
+                                            <div class="text-sm text-gray-900"><?php echo count($list['data']); ?></div>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap">
+                                            <div class="text-sm text-gray-500"><?php echo $list['created_at']; ?></div>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                                            <div class="flex space-x-2">
+                                                <a href="?action=export&list=<?php echo urlencode($name); ?>" class="text-green-600 hover:text-green-900">
+                                                    <span class="inline-flex items-center px-2 py-1 rounded text-xs font-medium bg-green-100 text-green-800">
+                                                        <svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                                                        </svg>
+                                                        Export
+                                                    </span>
+                                                </a>
+                                                <button onclick="viewList('<?php echo $name; ?>')" class="text-primary-600 hover:text-primary-900">
+                                                    <span class="inline-flex items-center px-2 py-1 rounded text-xs font-medium bg-primary-100 text-primary-800">
+                                                        <svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                                                        </svg>
+                                                        Ansehen
+                                                    </span>
+                                                </button>
+                                                <a href="?action=delete_list&list=<?php echo urlencode($name); ?>" onclick="return confirm('Sind Sie sicher, dass Sie diese Liste löschen möchten?');" class="text-red-600 hover:text-red-900">
+                                                    <span class="inline-flex items-center px-2 py-1 rounded text-xs font-medium bg-red-100 text-red-800">
+                                                        <svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                                        </svg>
+                                                        Löschen
+                                                    </span>
+                                                </a>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
+            </div>
+        </div>
+        <div id="analytics-tab" class="tab-content hidden">
+            <div class="glassmorphism rounded-xl shadow-lg p-6 mb-6">
+                <div class="flex items-center mb-4">
+                    <h2 class="text-xl font-semibold text-gray-800">Datenanalyse & Beziehungen</h2>
+                    <span class="ml-3 inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-purple-100 text-quantum">
+                        <svg class="w-3 h-3 mr-1" fill="currentColor" viewBox="0 0 20 20">
+                            <path fill-rule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clip-rule="evenodd" />
+                        </svg>
+                        KI-inspirierte Analyse
+                    </span>
+                </div>
+                
+                <div class="bg-blue-50 border-l-4 border-blue-400 p-4 mb-6 rounded-r-lg">
+                    <div class="flex">
+                        <div class="flex-shrink-0">
+                            <svg class="h-5 w-5 text-blue-400" viewBox="0 0 20 20" fill="currentColor">
+                                <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clip-rule="evenodd" />
+                            </svg>
+                        </div>
+                        <div class="ml-3">
+                            <p class="text-sm text-blue-700">
+                                Erkunden Sie detaillierte Analysen über Ihre Daten und die Beziehungen zwischen Tabellen. Diese Ansicht zeigt Entitätsbeziehungen, Datenqualitätsmetriken und andere Einblicke in Ihre hochgeladenen Dateien.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+                
+                <?php if (empty($_SESSION['uploaded_files'])): ?>
+                    <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 rounded-r-lg">
+                        <div class="flex">
+                            <div class="flex-shrink-0">
+                                <svg class="h-5 w-5 text-yellow-400" viewBox="0 0 20 20" fill="currentColor">
+                                    <path fill-rule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clip-rule="evenodd" />
+                                </svg>
+                            </div>
+                            <div class="ml-3">
+                                <p class="text-sm text-yellow-700">
+                                    Bitte erst CSV-Dateien hochladen, um Analysen zu sehen.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                <?php else: ?>
+                    <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                            <div class="flex items-center justify-between">
+                                <span class="text-sm font-medium text-gray-500">Tabellen gesamt</span>
+                                <svg class="w-5 h-5 text-blue-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4" />
+                                </svg>
+                            </div>
+                            <div class="mt-2">
+                                <p id="analytics-tables" class="text-3xl font-bold text-gray-800">0</p>
+                            </div>
+                        </div>
+                        
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                            <div class="flex items-center justify-between">
+                                <span class="text-sm font-medium text-gray-500">Datensätze gesamt</span>
+                                <svg class="w-5 h-5 text-green-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                                </svg>
+                            </div>
+                            <div class="mt-2">
+                                <p id="analytics-records" class="text-3xl font-bold text-gray-800">0</p>
+                            </div>
+                        </div>
+                        
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                            <div class="flex items-center justify-between">
+                                <span class="text-sm font-medium text-gray-500">Beziehungen</span>
+                                <svg class="w-5 h-5 text-yellow-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 20l4-16m2 16l4-16M6 9h14M4 15h14" />
+                                </svg>
+                            </div>
+                            <div class="mt-2">
+                                <p id="analytics-relationships" class="text-3xl font-bold text-gray-800">0</p>
+                            </div>
+                        </div>
+                        
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100">
+                            <div class="flex items-center justify-between">
+                                <span class="text-sm font-medium text-gray-500">Speichernutzung</span>
+                                <svg class="w-5 h-5 text-purple-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" />
+                                </svg>
+                            </div>
+                            <div class="mt-2">
+                                <p id="analytics-memory" class="text-3xl font-bold text-gray-800">0 MB</p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <h3 class="text-lg font-medium text-gray-900 mb-4">Beziehungsgraph</h3>
+                    <div class="shadow overflow-hidden border-b border-gray-200 sm:rounded-lg">
+                        <div class="overflow-x-auto">
+                            <table class="min-w-full divide-y divide-gray-200">
+                                <thead class="bg-gray-50">
+                                    <tr>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Quelltabelle</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Quellspalte</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Beziehung</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Zieltabelle</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Zielspalte</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Konfidenz</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="relationship-body" class="bg-white divide-y divide-gray-200">
+                                    <!-- Wird dynamisch gefüllt -->
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                <?php endif; ?>
+            </div>
+        </div>
+        <!-- System Info Modal -->
+        <div id="system-info-modal" class="fixed inset-0 z-50 hidden overflow-y-auto">
+            <div class="flex items-center justify-center min-h-screen pt-4 px-4 pb-20 text-center sm:block sm:p-0">
+                <div class="fixed inset-0 transition-opacity" aria-hidden="true">
+                    <div class="absolute inset-0 bg-gray-500 opacity-75"></div>
+                </div>
+                <span class="hidden sm:inline-block sm:align-middle sm:h-screen" aria-hidden="true">&#8203;</span>
+                <div class="inline-block align-bottom glassmorphism rounded-lg text-left overflow-hidden shadow-xl transform transition-all sm:my-8 sm:align-middle sm:max-w-lg sm:w-full">
+                    <div class="px-4 pt-5 pb-4 sm:p-6 sm:pb-4">
+                        <div class="sm:flex sm:items-start">
+                            <div class="mt-3 text-center sm:mt-0 sm:ml-4 sm:text-left">
+                                <h3 class="text-lg leading-6 font-medium text-gray-900 mb-4">
+                                    System-Informationen
+                                </h3>
+                                <div class="mt-2">
+                                    <h4 class="text-md font-medium text-gray-700">QUANTUM CSV Cross-Section Generator</h4>
+                                    <p class="text-sm text-gray-500 mb-4">Version: 2025.2.0 (Verbesserte Quantum Edition)</p>
+                                    
+                                    <p class="text-sm text-gray-600 mb-4">
+                                        Dieses hochmoderne Datenanalysetool verwendet optimierte Algorithmen, um intelligent Beziehungen zwischen Ihren CSV-Dateien zu erkennen und umfassende Querschnitte zu erstellen.
+                                    </p>
+                                    
+                                    <h4 class="text-md font-medium text-gray-700 mb-2">Hauptfunktionen:</h4>
+                                    <ul class="list-disc pl-5 text-sm text-gray-600 mb-4">
+                                        <li><b>Verbesserte CSV-Unterstützung:</b> Verarbeitet CSV, TXT und DAT Dateien mit verschiedenen Trennzeichen</li>
+                                        <li><b>Automatische Schema-Erkennung:</b> Erkennt Spaltentypen, Beziehungen und Datenmuster</li>
+                                        <li><b>Graph-basierte Traversierung:</b> Findet Verbindungen zwischen verschiedenen Tabellen</li>
+                                        <li><b>Intelligente Entitätsauflösung:</b> Erkennt, wann verschiedene Datensätze auf dieselbe Entität verweisen</li>
+                                        <li><b>Robuste Fehlerbehandlung:</b> Verbessertes Handling für fehlerhafte oder ungewöhnliche Datenformate</li>
+                                    </ul>
+                                    
+                                    <h4 class="text-md font-medium text-gray-700 mb-2">System-Status:</h4>
+                                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-3">
+                                        <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                                            <div class="flex items-center justify-between">
+                                                <span class="text-xs font-medium text-gray-500">Speichernutzung</span>
+                                                <svg class="w-4 h-4 text-blue-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                                                </svg>
+                                            </div>
+                                            <div class="mt-1">
+                                                <p id="modal-memory-usage" class="text-2xl font-bold text-gray-800">0 MB</p>
+                                            </div>
+                                        </div>
+                                        
+                                        <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                                            <div class="flex items-center justify-between">
+                                                <span class="text-xs font-medium text-gray-500">Spitzenspeicher</span>
+                                                <svg class="w-4 h-4 text-purple-400 opacity-75" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                                                </svg>
+                                            </div>
+                                            <div class="mt-1">
+                                                <p id="modal-peak-memory" class="text-2xl font-bold text-gray-800">0 MB</p>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="bg-gray-50 px-4 py-3 sm:px-6 sm:flex sm:flex-row-reverse">
+                        <button type="button" onclick="closeModal('system-info-modal')" class="w-full inline-flex justify-center rounded-md border border-transparent shadow-sm px-4 py-2 bg-primary-600 text-base font-medium text-white hover:bg-primary-700 focus:outline-none sm:ml-3 sm:w-auto sm:text-sm">
+                            Schließen
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="mt-20 text-center text-gray-500 text-sm">
+            <p>QUANTUM CSV Cross-Section Generator 2025 | <a href="?action=show_log" target="_blank" class="text-primary-600 hover:text-primary-800">System-Log anzeigen</a></p>
+        </div>
+    </div>
+    <script>
+        // Aktueller AJAX-Request
+        let currentRequest = null;
+        
+        // Tab-Funktionalität
+        function openTab(tabId) {
+            // Alle Tabs ausblenden
+            document.querySelectorAll('.tab-content').forEach(tab => {
+                tab.classList.add('hidden');
+            });
+            
+            document.querySelectorAll('.tab-btn').forEach(btn => {
+                btn.classList.remove('text-primary-700', 'border-b-2', 'border-primary-500');
+                btn.classList.add('text-gray-500');
+            });
+            
+            // Ausgewählten Tab anzeigen
+            document.getElementById(tabId).classList.remove('hidden');
+            document.querySelector(`.tab-btn[data-tab="${tabId}"]`).classList.remove('text-gray-500');
+            document.querySelector(`.tab-btn[data-tab="${tabId}"]`).classList.add('text-primary-700', 'border-b-2', 'border-primary-500');
+            
+            // Analytics aktualisieren, wenn Analytics-Tab geöffnet wird
+            if (tabId === 'analytics-tab') {
+                loadAnalytics();
+            }
+            
+            // Dateiliste aktualisieren, wenn Upload-Tab geöffnet wird
+            if (tabId === 'upload-tab') {
+                refreshFilesList();
+            }
+        }
+        
+        // Modal-Funktionalität
+        function showModal(modalId) {
+            document.getElementById(modalId).classList.remove('hidden');
+        }
+        
+        function closeModal(modalId) {
+            document.getElementById(modalId).classList.add('hidden');
+        }
+        
+        // System-Info-Modal
+        function showSystemInfo() {
+            // Systemstatistiken abrufen
+            fetch('', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: 'action=get_system_stats'
+            })
+            .then(response => response.json())
+            .then(data => {
+                document.getElementById('modal-memory-usage').textContent = formatBytes(data.memory_usage);
+                document.getElementById('modal-peak-memory').textContent = formatBytes(data.peak_memory);
+                showModal('system-info-modal');
+            })
+            .catch(error => {
+                console.error('Fehler beim Abrufen der Systemstatistiken:', error);
+            });
+        }
+        
+        // Bytes in menschenlesbares Format formatieren
+        function formatBytes(bytes, decimals = 2) {
+            if (bytes === 0) return '0 Bytes';
+            
+            const k = 1024;
+            const dm = decimals < 0 ? 0 : decimals;
+            const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+            
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            
+            return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
+        }
+        
+        // Zahl mit Kommas formatieren
+        function formatNumber(num) {
+            return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+        }
+        
+        // Hochgeladene Dateiliste aktualisieren
+        function refreshFilesList() {
+            fetch('', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: 'action=get_system_stats'
+            })
+            .then(response => response.json())
+            .then(data => {
+                // Statistiken aktualisieren
+                document.getElementById('stat-files').textContent = formatNumber(data.files);
+                document.getElementById('stat-rows').textContent = formatNumber(data.rows_total);
+                document.getElementById('stat-values').textContent = formatNumber(data.values_indexed);
+                document.getElementById('stat-relationships').textContent = formatNumber(data.relationships);
+                
+                // Dateitabelle anzeigen/ausblenden
+                if (data.files > 0) {
+                    document.getElementById('uploaded-files-container').classList.remove('hidden');
+                    document.getElementById('no-files-message').classList.add('hidden');
+                    
+                    // Hier könnte code zum Aktualisieren der Dateitabelle stehen
+                    updateFileTable();
+                } else {
+                    document.getElementById('uploaded-files-container').classList.add('hidden');
+                    document.getElementById('no-files-message').classList.remove('hidden');
+                }
+            })
+            .catch(error => {
+                console.error('Fehler beim Aktualisieren der Dateiliste:', error);
+            });
+        }
+        
+        // Dateitabelle mit Statistiken aktualisieren
+        function updateFileTable() {
+            // Daten aus der $_SESSION['stats'] abrufen, falls verfügbar
+            if (typeof window.fileStatsData !== 'undefined') {
+                const fileStats = window.fileStatsData;
+                const tableBody = document.getElementById('uploaded-files-body');
+                
+                // Tabelle leeren
+                tableBody.innerHTML = '';
+                
+                // Jede Datei als Zeile hinzufügen
+                for (const fileName in fileStats) {
+                    const fileStat = fileStats[fileName];
+                    const row = document.createElement('tr');
+                    
+                    // Dateiname
+                    const nameCell = document.createElement('td');
+                    nameCell.className = 'px-6 py-4 whitespace-nowrap';
+                    nameCell.innerHTML = `<div class="text-sm font-medium text-gray-900">${fileName}</div>`;
+                    row.appendChild(nameCell);
+                    
+                    // Spaltenanzahl
+                    const columnsCell = document.createElement('td');
+                    columnsCell.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                    columnsCell.textContent = fileStat.columns || 0;
+                    row.appendChild(columnsCell);
+                    
+                    // Zeilenanzahl
+                    const rowsCell = document.createElement('td');
+                    rowsCell.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                    rowsCell.textContent = formatNumber(fileStat.rows_processed || 0);
+                    row.appendChild(rowsCell);
+                    
+                    // Indexierte Werte
+                    const valuesCell = document.createElement('td');
+                    valuesCell.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                    valuesCell.textContent = formatNumber(fileStat.values_indexed || 0);
+                    row.appendChild(valuesCell);
+                    
+                    // Qualitätswert mit farbigem Badge
+                    const quality = fileStat.quality_score || 0;
+                    let qualityClass = 'bg-red-100 text-red-800';
+                    if (quality >= 80) {
+                        qualityClass = 'bg-green-100 text-green-800';
+                    } else if (quality >= 50) {
+                        qualityClass = 'bg-yellow-100 text-yellow-800';
+                    } else if (quality >= 30) {
+                        qualityClass = 'bg-orange-100 text-orange-800';
+                    }
+                    
+                    const qualityCell = document.createElement('td');
+                    qualityCell.className = 'px-6 py-4 whitespace-nowrap';
+                    qualityCell.innerHTML = `<span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${qualityClass}">${quality}/100</span>`;
+                    row.appendChild(qualityCell);
+                    
+                    // Verarbeitungszeit
+                    const timeCell = document.createElement('td');
+                    timeCell.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                    timeCell.textContent = fileStat.duration ? `${Math.round(fileStat.duration * 1000)} ms` : 'n/a';
+                    row.appendChild(timeCell);
+                    
+                    tableBody.appendChild(row);
+                }
+            }
+        }
+        
+        // Dateien-Auswahl-Event-Listener
+        document.addEventListener('DOMContentLoaded', function() {
+            const fileInput = document.getElementById('csv_files');
+            const selectedFiles = document.getElementById('selected-files');
+            
+            if (fileInput) {
+                fileInput.addEventListener('change', function() {
+                    if (fileInput.files.length > 0) {
+                        let fileNames = Array.from(fileInput.files).map(file => file.name).join(', ');
+                        selectedFiles.textContent = `Ausgewählte Dateien: ${fileNames}`;
+                    } else {
+                        selectedFiles.textContent = '';
+                    }
+                });
+            }
+            
+            // Dateiupload mit Fortschritt
+            const uploadForm = document.getElementById('upload-form');
+            
+            if (uploadForm) {
+                uploadForm.addEventListener('submit', function(e) {
+                    e.preventDefault();
+                    
+                    const fileInput = document.getElementById('csv_files');
+                    if (fileInput.files.length === 0) {
+                        alert('Bitte wählen Sie mindestens eine CSV-Datei aus.');
+                        return;
+                    }
+                    
+                    // Fortschritt anzeigen
+                    document.getElementById('upload-button').disabled = true;
+                    document.getElementById('upload-progress').classList.remove('hidden');
+                    
+                    // Fortschrittsanimation starten
+                    let progress = 0;
+                    const progressBar = document.getElementById('upload-progress-bar');
+                    const progressPercentage = document.getElementById('upload-progress-percentage');
+                    
+                    const progressInterval = setInterval(function() {
+                        progress += 2;
+                        if (progress > 95) {
+                            progress = 95;
+                        }
+                        progressBar.style.width = progress + '%';
+                        progressPercentage.textContent = progress + '%';
+                    }, 100);
+                    
+                    // FormData vorbereiten
+                    const formData = new FormData(uploadForm);
+                    
+                    // AJAX-Request senden
+                    fetch('', {
+                        method: 'POST',
+                        body: formData
+                    })
+                    .then(response => {
+                        if (!response.ok) {
+                            throw new Error(`Server responded with status: ${response.status}`);
+                        }
+                        return response.json();
+                    })
+                    .then(data => {
+                        // Fortschrittsanimation stoppen
+                        clearInterval(progressInterval);
+                        progressBar.style.width = '100%';
+                        progressPercentage.textContent = '100%';
+                        
+                        // Ergebnis anzeigen
+                        const messageEl = document.createElement('div');
+                        messageEl.className = `${data.success ? 'bg-green-50 text-green-800 border-green-200' : 'bg-red-50 text-red-800 border-red-200'} p-4 mb-6 rounded-lg border shadow-sm`;
+                        messageEl.textContent = data.message;
+                        
+                        // Nachricht vor dem Formular einfügen
+                        uploadForm.parentNode.insertBefore(messageEl, uploadForm);
+                        
+                        // Nachricht nach 5 Sekunden ausblenden
+                        setTimeout(() => {
+                            messageEl.remove();
+                        }, 5000);
+                        
+                        // Formular und Fortschritt zurücksetzen
+                        document.getElementById('upload-button').disabled = false;
+                        document.getElementById('upload-progress').classList.add('hidden');
+                        uploadForm.reset();
+                        selectedFiles.textContent = '';
+                        
+                        // Dateiliste aktualisieren
+                        refreshFilesList();
+                        
+                        // Falls Statistiken verfügbar sind, für die Dateitabelle speichern
+                        if (data.stats && data.stats.file_stats) {
+                            window.fileStatsData = data.stats.file_stats;
+                            updateFileTable();
+                        }
+                    })
+                    .catch(error => {
+                        clearInterval(progressInterval);
+                        
+                        // Fehler anzeigen
+                        const messageEl = document.createElement('div');
+                        messageEl.className = 'bg-red-50 text-red-800 border-red-200 p-4 mb-6 rounded-lg border shadow-sm';
+                        messageEl.textContent = 'Fehler beim Hochladen der Dateien: ' + error.message;
+                        
+                        // Nachricht vor dem Formular einfügen
+                        uploadForm.parentNode.insertBefore(messageEl, uploadForm);
+                        
+                        // Formular und Fortschritt zurücksetzen
+                        document.getElementById('upload-button').disabled = false;
+                        document.getElementById('upload-progress').classList.add('hidden');
+                        
+                        console.error('Upload error:', error);
+                    });
+                });
+            }
+            
+            // Dateiliste initialisieren
+            refreshFilesList();
+            
+            // Enter-Taste für Suche
+            const searchInput = document.getElementById('search-input');
+            if (searchInput) {
+                searchInput.addEventListener('keypress', function(e) {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        startSearch();
+                    }
+                });
+            }
+        });
+        
+        // Querschnitt-Suche
+        function startSearch() {
+            const searchValue = document.getElementById('search-input').value.trim();
+            
+            if (!searchValue) {
+                alert('Bitte geben Sie einen Suchbegriff ein.');
+                return;
+            }
+            
+            // Fortschritt anzeigen
+            document.getElementById('search-button').disabled = true;
+            document.getElementById('search-progress').classList.remove('hidden');
+            document.getElementById('search-results').classList.add('hidden');
+            document.getElementById('data-container').classList.add('hidden');
+            
+            // Fortschrittsanimation starten
+            let progress = 0;
+            const progressBar = document.getElementById('search-progress-bar');
+            const progressPercentage = document.getElementById('search-progress-percentage');
+            
+            const progressInterval = setInterval(function() {
+                progress += 1.5;
+                if (progress > 95) {
+                    progress = 95;
+                }
+                progressBar.style.width = progress + '%';
+                progressPercentage.textContent = progress + '%';
+            }, 50);
+            
+            // AJAX-Request senden
+            currentRequest = fetch('', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: `action=search&search_value=${encodeURIComponent(searchValue)}`
+            })
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error(`Server responded with status: ${response.status}`);
+                }
+                return response.json();
+            })
+            .then(data => {
+                // Fortschrittsanimation stoppen
+                clearInterval(progressInterval);
+                progressBar.style.width = '100%';
+                progressPercentage.textContent = '100%';
+                
+                // Ergebnisse anzeigen
+                document.getElementById('search-button').disabled = false;
+                document.getElementById('search-progress').classList.add('hidden');
+                document.getElementById('search-results').classList.remove('hidden');
+                
+                // Ergebnismeldung aktualisieren
+                const resultMessage = document.getElementById('result-message');
+                if (data.success) {
+                    resultMessage.innerHTML = `<div class="bg-green-50 text-green-800 border-green-200 p-4 mb-6 rounded-lg border shadow-sm">${data.message}</div>`;
+                    
+                    // Statistiken aktualisieren
+                    document.getElementById('result-rows').textContent = formatNumber(data.rows);
+                    document.getElementById('result-time').textContent = (data.stats.duration * 1000).toFixed(2) + ' ms';
+                    document.getElementById('result-iterations').textContent = formatNumber(data.stats.iterations || 0);
+                    document.getElementById('result-tables').textContent = formatNumber(data.stats.tables_used || 0);
+                    
+                    // Export-Link aktualisieren
+                    document.getElementById('export-link').href = `?action=export&list=${encodeURIComponent(data.list_name)}`;
+                    
+                    // Listennamen für Datenladung speichern
+                    window.currentListName = data.list_name;
+                } else {
+                    resultMessage.innerHTML = `<div class="bg-red-50 text-red-800 border-red-200 p-4 mb-6 rounded-lg border shadow-sm">${data.message}</div>`;
+                    document.getElementById('data-container').classList.add('hidden');
+                }
+                
+                currentRequest = null;
+            })
+            .catch(error => {
+                clearInterval(progressInterval);
+                
+                // Fehler anzeigen
+                document.getElementById('search-button').disabled = false;
+                document.getElementById('search-progress').classList.add('hidden');
+                
+                const resultMessage = document.getElementById('result-message');
+                resultMessage.innerHTML = `<div class="bg-red-50 text-red-800 border-red-200 p-4 mb-6 rounded-lg border shadow-sm">Fehler bei der Suche: ${error.message}</div>`;
+                
+                currentRequest = null;
+                console.error('Search error:', error);
+            });
+        }
+        
+        // Suche abbrechen
+        function cancelSearch() {
+            if (currentRequest && currentRequest.then) {
+                // Wir können den Fetch-Request nicht direkt abbrechen, aber wir können die UI zurücksetzen
+                document.getElementById('search-button').disabled = false;
+                document.getElementById('search-progress').classList.add('hidden');
+                
+                // Nutzer informieren
+                const resultMessage = document.getElementById('result-message');
+                resultMessage.innerHTML = `<div class="bg-yellow-50 text-yellow-800 border-yellow-200 p-4 mb-6 rounded-lg border shadow-sm">Suche abgebrochen</div>`;
+                document.getElementById('search-results').classList.remove('hidden');
+            }
+        }
+        
+        // Tabellendaten laden
+        function loadTableData() {
+            if (!window.currentListName) return;
+            
+            const viewButton = document.getElementById('view-data-button');
+            viewButton.disabled = true;
+            viewButton.innerHTML = `
+                <svg class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                </svg>
+                Laden...
+            `;
+            
+            // AJAX-Request senden
+            fetch('', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: `action=get_list_data&list_name=${encodeURIComponent(window.currentListName)}`
+            })
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error(`Server responded with status: ${response.status}`);
+                }
+                return response.json();
+            })
+            .then(data => {
+                viewButton.disabled = false;
+                viewButton.innerHTML = `
+                    <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                    </svg>
+                    Daten anzeigen
+                `;
+                
+                if (data.success) {
+                    populateTable(data.data);
+                    document.getElementById('data-container').classList.remove('hidden');
+                } else {
+                    alert('Fehler beim Laden der Daten: ' + data.message);
+                }
+            })
+            .catch(error => {
+                viewButton.disabled = false;
+                viewButton.innerHTML = `
+                    <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                    </svg>
+                    Daten anzeigen
+                `;
+                alert('Fehler beim Laden der Daten: ' + error.message);
+                console.error('Data loading error:', error);
+            });
+        }
+        
+        // Tabelle mit Daten füllen
+        function populateTable(data) {
+            if (!data || data.length === 0) return;
+            
+            const header = document.getElementById('result-header');
+            const body = document.getElementById('result-body');
+            
+            // Bisherigen Inhalt löschen
+            header.innerHTML = '';
+            body.innerHTML = '';
+            
+            // Spalten aus erster Zeile abrufen
+            const columns = Object.keys(data[0]);
+            
+            // Header erstellen
+            columns.forEach(column => {
+                const th = document.createElement('th');
+                th.textContent = column;
+                th.className = 'px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider';
+                header.appendChild(th);
+            });
+            
+            // Zeilen erstellen (auf 100 limitieren für Performance)
+            const rowLimit = Math.min(100, data.length);
+            
+            for (let i = 0; i < rowLimit; i++) {
+                const tr = document.createElement('tr');
+                tr.className = i % 2 === 0 ? 'bg-white' : 'bg-gray-50';
+                
+                columns.forEach(column => {
+                    const td = document.createElement('td');
+                    
+                    // Arrays als JSON anzeigen
+                    if (Array.isArray(data[i][column])) {
+                        td.textContent = JSON.stringify(data[i][column]);
+                    } else {
+                        td.textContent = data[i][column] || '';
+                    }
+                    
+                    td.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                    tr.appendChild(td);
+                });
+                
+                body.appendChild(tr);
+            }
+            
+            // Hinweis hinzufügen, wenn Daten gekürzt wurden
+            if (data.length > rowLimit) {
+                const tr = document.createElement('tr');
+                const td = document.createElement('td');
+                td.colSpan = columns.length;
+                td.style.textAlign = 'center';
+                td.className = 'px-6 py-4 text-sm text-gray-500 italic';
+                td.textContent = `Zeigt ${rowLimit} von ${data.length} Zeilen. Exportieren Sie für die vollständigen Daten.`;
+                tr.appendChild(td);
+                body.appendChild(tr);
+            }
+        }
+        
+        // Liste anzeigen
+        function viewList(listName) {
+            window.currentListName = listName;
+            loadTableData();
+            openTab('search-tab');
+            
+            // Ergebnisse anzeigen
+            document.getElementById('search-results').classList.remove('hidden');
+            
+            // Info-Nachricht anzeigen
+            const resultMessage = document.getElementById('result-message');
+            resultMessage.innerHTML = `<div class="bg-blue-50 text-blue-800 border-blue-200 p-4 mb-6 rounded-lg border shadow-sm">Liste "${listName}" wird angezeigt</div>`;
+        }
+        
+        // Analytik laden
+        function loadAnalytics() {
+            // Allgemeine Statistiken laden
+            fetch('', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: 'action=get_system_stats'
+            })
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error(`Server responded with status: ${response.status}`);
+                }
+                return response.json();
+            })
+            .then(data => {
+                document.getElementById('analytics-tables').textContent = formatNumber(data.files);
+                document.getElementById('analytics-records').textContent = formatNumber(data.rows_total);
+                document.getElementById('analytics-relationships').textContent = formatNumber(data.relationships);
+                document.getElementById('analytics-memory').textContent = formatBytes(data.memory_usage);
+            })
+            .catch(error => {
+                console.error('Fehler beim Laden der Analytikdaten:', error);
+            });
+            
+            // Entitätsgraph laden
+            fetch('', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: 'action=get_entity_graph'
+            })
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error(`Server responded with status: ${response.status}`);
+                }
+                return response.json();
+            })
+            .then(data => {
+                if (data.success && data.graph && data.graph.edges) {
+                    // Beziehungstabelle füllen
+                    const tbody = document.getElementById('relationship-body');
+                    tbody.innerHTML = '';
+                    
+                    Object.values(data.graph.edges).forEach(edge => {
+                        const tr = document.createElement('tr');
+                        tr.className = 'bg-white hover:bg-gray-50';
+                        
+                        // Quelltabelle
+                        const fromTd = document.createElement('td');
+                        fromTd.textContent = edge.from;
+                        fromTd.className = 'px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900';
+                        tr.appendChild(fromTd);
+                        
+                        // Quellspalte
+                        const fromColTd = document.createElement('td');
+                        fromColTd.textContent = edge.from_column;
+                        fromColTd.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                        tr.appendChild(fromColTd);
+                        
+                        // Beziehungstyp
+                        const relTd = document.createElement('td');
+                        if (edge.type === 'many_to_one') {
+                            relTd.innerHTML = `
+                                <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-blue-100 text-blue-800">
+                                    <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                    N:1
+                                </span>
+                            `;
+                        } else {
+                            relTd.innerHTML = `
+                                <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-purple-100 text-purple-800">
+                                    <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+                                    </svg>
+                                    ${edge.type}
+                                </span>
+                            `;
+                        }
+                        relTd.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                        tr.appendChild(relTd);
+                        
+                        // Zieltabelle
+                        const toTd = document.createElement('td');
+                        toTd.textContent = edge.to;
+                        toTd.className = 'px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900';
+                        tr.appendChild(toTd);
+                        
+                        // Zielspalte
+                        const toColTd = document.createElement('td');
+                        toColTd.textContent = edge.to_column;
+                        toColTd.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                        tr.appendChild(toColTd);
+                        
+                        // Konfidenz
+                        const confTd = document.createElement('td');
+                        const confidence = (edge.confidence * 100).toFixed(0);
+                        confTd.innerHTML = `
+                            <div class="flex items-center">
+                                <div class="w-16 bg-gray-200 rounded-full h-2.5 mr-2">
+                                    <div class="bg-gradient-to-r from-blue-500 to-purple-600 h-2.5 rounded-full" style="width: ${confidence}%"></div>
+                                </div>
+                                <span class="text-sm text-gray-700">${confidence}%</span>
+                            </div>
+                        `;
+                        confTd.className = 'px-6 py-4 whitespace-nowrap text-sm text-gray-500';
+                        tr.appendChild(confTd);
+                        
+                        tbody.appendChild(tr);
+                    });
+                }
+            })
+            .catch(error => {
+                console.error('Fehler beim Laden des Entitätsgraphen:', error);
+            });
+        }
+    </script>
+</body>
+</html>
